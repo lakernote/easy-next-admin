@@ -1,0 +1,51 @@
+package com.laker.admin.module.assistant.config;
+
+import lombok.Data;
+import org.springframework.boot.context.properties.ConfigurationProperties;
+
+import java.time.Duration;
+
+/** 助手配置，前缀 {@code easy.assistant}。 */
+@Data
+@ConfigurationProperties(prefix = "easy.assistant")
+public class AssistantProperties {
+
+    private Model model = new Model();
+    private Runtime runtime = new Runtime();
+
+    @Data
+    public static class Model {
+        /** OpenAI Chat Completions 接口地址；也可指向兼容网关。 */
+        private String baseUrl = "https://api.openai.com/v1";
+        private String completionsPath = "/chat/completions";
+        /** 为空时不发送 Authorization 头（本地模型）。 */
+        private String apiKey;
+        private String model = "gpt-6.2-sol";
+        /** 单次模型调用超时；推理模型会先“思考”，不宜太短。 */
+        private Duration timeout = Duration.ofSeconds(60);
+        /** 推理强度 low / medium / high；为空不发送（非推理模型需置空）。 */
+        private String reasoningEffort = "low";
+        /** 为空不发送。推理模型只支持默认值，不要设置；非推理模型做 Tool 调用建议 0。 */
+        private Double temperature;
+        /** 单次输出上限（max_completion_tokens），推理模型的思考 Token 也计入。 */
+        private Integer maxCompletionTokens = 4000;
+        /** Tool 定义是否以 strict 模式发送（OpenAI 推荐开启）；模型网关不支持时关闭。 */
+        private boolean strictTools = true;
+        /** 是否流式输出（逐字显示）。 */
+        private boolean streamingEnabled = true;
+        /** 一轮对话最多调用模型几次，防止 Tool 调用死循环。 */
+        private int maxSteps = 5;
+    }
+
+    @Data
+    public static class Runtime {
+        /** SSE 连接最长保持时间。 */
+        private Duration streamTimeout = Duration.ofMinutes(3);
+        /** SSE 心跳间隔，防止网关断开空闲连接。 */
+        private Duration heartbeatInterval = Duration.ofSeconds(15);
+        /** 执行 Agent 的线程池，满了直接拒绝并提示“繁忙”。 */
+        private int executorCoreSize = 8;
+        private int executorMaxSize = 32;
+        private int executorQueueCapacity = 32;
+    }
+}

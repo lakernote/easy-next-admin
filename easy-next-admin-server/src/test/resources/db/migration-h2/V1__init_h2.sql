@@ -134,24 +134,6 @@ CREATE TABLE user_message (
   created_at TIMESTAMP
 );
 
-CREATE TABLE observability_remote_call_log (
-  id BIGINT PRIMARY KEY,
-  trace_id VARCHAR(64),
-  target VARCHAR(160),
-  method VARCHAR(160),
-  success TINYINT,
-  duration_ms BIGINT,
-  error_message VARCHAR(500),
-  create_by BIGINT,
-  create_dept_id BIGINT,
-  create_time TIMESTAMP,
-  update_by BIGINT,
-  update_time TIMESTAMP,
-  deleted TINYINT DEFAULT 0,
-  version INT DEFAULT 0,
-  remark VARCHAR(500)
-);
-
 CREATE TABLE sys_dept (
   id BIGINT PRIMARY KEY,
   dept_name VARCHAR(100),
@@ -714,6 +696,32 @@ CREATE TABLE biz_repair_request (
   updated_at TIMESTAMP
 );
 
+CREATE TABLE ai_conversation (
+  id bigint NOT NULL,
+  user_id bigint NOT NULL,
+  title varchar(120) NOT NULL,
+  pending_action_id varchar(64) DEFAULT NULL,
+  pending_action_json CLOB,
+  last_message_at datetime NOT NULL,
+  created_at datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (id)
+);
+
+CREATE TABLE ai_message (
+  id bigint NOT NULL,
+  conversation_id bigint NOT NULL,
+  user_id bigint NOT NULL,
+  role varchar(16) NOT NULL,
+  content CLOB NOT NULL,
+  status varchar(32) DEFAULT NULL,
+  card_json CLOB,
+  created_at datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (id)
+);
+
+CREATE INDEX idx_ai_conversation_user ON ai_conversation (user_id,last_message_at);
+CREATE INDEX idx_ai_message_conversation ON ai_message (conversation_id,created_at);
+
 INSERT INTO sys_dept (id, dept_name, full_name, pid, tree_path, leader_user_id, status, sort, create_by, create_dept_id, create_time, update_by, update_time, deleted, version)
 VALUES
   (202604280103000001, '易企科技有限公司', '易企科技有限公司', 0, '/202604280103000001/', 202604280101000001, 1, 10, 202604280101000001, 202604280103000001, CURRENT_TIMESTAMP, 202604280101000001, CURRENT_TIMESTAMP, 0, 0),
@@ -798,17 +806,17 @@ VALUES
   (202604280104000212, 202604280104000205, '清理缓存', '', 'DELETE /api/monitor/cache/{cacheName}, DELETE /api/monitor/cache/{cacheName}/entries', 11, 1, '允许按缓存名称清理缓存，或按 key 精确清理缓存项。', CURRENT_TIMESTAMP, 202604280101000001, CURRENT_TIMESTAMP, 0, 0, 2, 'monitor:cache:clear', NULL, 0, 202604280101000001, 202604280103000001),
   (202604280104000203, 202604280104000200, '实时日志', 'Document', '/monitor/weblog', 40, 1, '查看 logback 当前文件日志，支持关键词、级别和行数过滤。', CURRENT_TIMESTAMP, 202604280101000001, CURRENT_TIMESTAMP, 0, 0, 1, 'monitor:weblog:view', '@/views/monitor/WebLogView.vue', 1, 202604280101000001, 202604280103000001),
   (202605130104000001, 202604280104000203, '调整日志级别', '', '', 11, 1, '允许在白名单范围内临时调整实时日志级别。', CURRENT_TIMESTAMP, 202604280101000001, CURRENT_TIMESTAMP, 0, 0, 2, 'monitor:weblog:level', NULL, 0, 202604280101000001, 202604280103000001),
+  (202610140104000205, 202604280104000200, '运行诊断', 'DataAnalysis', '/monitor/diagnosis', 45, 1, '查看 Metrics、Slow、Errors，并从慢调用或错误打开关联 Trace。', CURRENT_TIMESTAMP, 202604280101000001, CURRENT_TIMESTAMP, 0, 0, 1, 'monitor:diagnosis:view', '@/views/monitor/RuntimeDiagnosisView.vue', 1, 202604280101000001, 202604280103000001),
   (202604280104000250, 0, '审计中心', 'Operation', '', 35, 1, '登录、操作、数据变更、异常和接口访问审计分组。', CURRENT_TIMESTAMP, 202604280101000001, CURRENT_TIMESTAMP, 0, 0, 0, NULL, NULL, 1, 202604280101000001, 202604280103000001),
   (202604280104000202, 202604280104000250, '行为审计', 'Operation', '/audit/behavior', 10, 1, '查看登录、操作、数据变更、异常和接口访问审计。', CURRENT_TIMESTAMP, 202604280101000001, CURRENT_TIMESTAMP, 0, 0, 1, 'audit:behavior:view', '@/views/audit/BehaviorAuditView.vue', 1, 202604280101000001, 202604280103000001),
   (202604280104000500, 0, '消息中心', 'Bell', '/messages', 38, 1, '查看流程待办、抄送、审计提醒和任务消息。', CURRENT_TIMESTAMP, 202604280101000001, CURRENT_TIMESTAMP, 0, 0, 1, 'message:view', '@/views/message/MessageCenterView.vue', 1, 202604280101000001, 202604280103000001),
   (202604280104000501, 202604280104000500, '标记消息已读', '', '', 11, 1, '允许将自己的站内消息标记为已读。', CURRENT_TIMESTAMP, 202604280101000001, CURRENT_TIMESTAMP, 0, 0, 2, 'message:read', NULL, 0, 202604280101000001, 202604280103000001),
-  (202607070104000001, 0, '智能助手', 'ChatDotRound', '', 39, 1, '面向员工的智能对话，以及仅管理员可见的同步和 SSE 调试入口。', CURRENT_TIMESTAMP, 202604280101000001, CURRENT_TIMESTAMP, 0, 0, 0, NULL, NULL, 1, 202604280101000001, 202604280103000001),
-  (202607070104000006, 202607070104000001, '智能对话', 'ChatDotRound', '/assistant/chat', 10, 1, '通过多轮自然语言对话查询企业数据或发起受控业务动作。', CURRENT_TIMESTAMP, 202604280101000001, CURRENT_TIMESTAMP, 0, 0, 1, 'assistant:chat', '@/views/assistant/AssistantChatView.vue', 1, 202604280101000001, 202604280103000001),
-  (202607070104000007, 202607070104000006, '发送对话消息', '', 'POST /api/assistant/chat/messages', 11, 1, '允许当前用户在自己的权限和数据范围内使用企业智能助手。', CURRENT_TIMESTAMP, 202604280101000001, CURRENT_TIMESTAMP, 0, 0, 2, 'assistant:chat', NULL, 0, 202604280101000001, 202604280103000001),
-  (202607070104000003, 202607070104000001, '同步调试', 'ChatLineRound', '/assistant/debug', 20, 1, '查看完整响应、Tool 证据、模型调用、耗时拆分和内部执行轨迹。', CURRENT_TIMESTAMP, 202604280101000001, CURRENT_TIMESTAMP, 0, 0, 1, 'assistant:debug', '@/views/assistant/AssistantDebugView.vue', 1, 202604280101000001, 202604280103000001),
-  (202607070104000002, 202607070104000003, '发送助手消息', '', 'POST /api/assistant/messages', 11, 1, '允许向智能助手调试入口发送消息并返回内部执行轨迹。', CURRENT_TIMESTAMP, 202604280101000001, CURRENT_TIMESTAMP, 0, 0, 2, 'assistant:debug', NULL, 0, 202604280101000001, 202604280103000001),
-  (202607070104000004, 202607070104000001, 'SSE 调试', 'Connection', '/assistant/stream-debug', 30, 1, '通过 SSE 观察每个组件的执行事件、耗时、token、prompt、tools 和模型响应。', CURRENT_TIMESTAMP, 202604280101000001, CURRENT_TIMESTAMP, 0, 0, 1, 'assistant:debug', '@/views/assistant/AssistantStreamDebugView.vue', 1, 202604280101000001, 202604280103000001),
-  (202607070104000005, 202607070104000004, '发送助手 SSE 消息', '', 'POST /api/assistant/messages/stream', 21, 1, '允许通过 SSE 调试入口发送助手消息并观察执行过程。', CURRENT_TIMESTAMP, 202604280101000001, CURRENT_TIMESTAMP, 0, 0, 2, 'assistant:debug', NULL, 0, 202604280101000001, 202604280103000001),
+  (202607070104000001, 0, '智能助手', 'ChatDotRound', '', 39, 1, '智能助手示例：帮助文档问答（读）与请假申请（写，需人工确认）。', CURRENT_TIMESTAMP, 202604280101000001, CURRENT_TIMESTAMP, 0, 0, 0, NULL, NULL, 1, 202604280101000001, 202604280103000001),
+  (202607070104000006, 202607070104000001, '智能对话', 'ChatDotRound', '/assistant/chat', 10, 1, '多轮对话：查询帮助文档，或起草请假申请并确认提交。', CURRENT_TIMESTAMP, 202604280101000001, CURRENT_TIMESTAMP, 0, 0, 1, 'assistant:chat', '@/views/assistant/AssistantChatView.vue', 1, 202604280101000001, 202604280103000001),
+  (202607070104000007, 202607070104000006, '发送流式对话', '', 'POST /api/assistant/chat/messages/stream', 11, 1, '发送消息并通过 SSE 接收进度、增量文本和最终结果。', CURRENT_TIMESTAMP, 202604280101000001, CURRENT_TIMESTAMP, 0, 0, 2, 'assistant:chat', NULL, 0, 202604280101000001, 202604280103000001),
+  (202607070104000008, 202607070104000006, '处理助手确认卡片', '', 'POST /api/assistant/actions/decide', 12, 1, '用户点击确认卡片后按 actionId 执行已保存的写操作草稿，不经过模型。', CURRENT_TIMESTAMP, 202604280101000001, CURRENT_TIMESTAMP, 0, 0, 2, 'assistant:chat', NULL, 0, 202604280101000001, 202604280103000001),
+  (202607070104000010, 202607070104000006, '查看对话历史', '', 'GET /api/assistant/conversations', 14, 1, '查看自己的历史会话与消息。', CURRENT_TIMESTAMP, 202604280101000001, CURRENT_TIMESTAMP, 0, 0, 2, 'assistant:chat', NULL, 0, 202604280101000001, 202604280103000001),
+  (202607070104000011, 202607070104000006, '删除对话', '', 'DELETE /api/assistant/conversations/{id}', 15, 1, '删除自己的历史会话及其消息。', CURRENT_TIMESTAMP, 202604280101000001, CURRENT_TIMESTAMP, 0, 0, 2, 'assistant:chat', NULL, 0, 202604280101000001, 202604280103000001),
   (202604280104000510, 0, '个人中心', 'UserFilled', '/profile/security', 39, 1, '维护个人资料、头像、密码、登录历史和会话。', CURRENT_TIMESTAMP, 202604280101000001, CURRENT_TIMESTAMP, 0, 0, 1, 'profile:view', '@/views/profile/ProfileSecurityView.vue', 0, 202604280101000001, 202604280103000001),
   (202604280104000511, 202604280104000510, '编辑个人资料', '', '', 11, 1, '允许维护自己的基础资料和头像。', CURRENT_TIMESTAMP, 202604280101000001, CURRENT_TIMESTAMP, 0, 0, 2, 'profile:edit', NULL, 0, 202604280101000001, 202604280103000001),
   (202604280104000512, 202604280104000510, '修改个人密码', '', '', 12, 1, '允许修改自己的登录密码。', CURRENT_TIMESTAMP, 202604280101000001, CURRENT_TIMESTAMP, 0, 0, 2, 'profile:password:change', NULL, 0, 202604280101000001, 202604280103000001),
@@ -1014,6 +1022,7 @@ JOIN sys_menu permission_resource ON permission_resource.deleted = 0
                                  'monitor:cache:clear',
                                  'monitor:weblog:view',
                                  'monitor:weblog:level',
+                                 'monitor:diagnosis:view',
                                  'schedule:job:list',
                                  'schedule:job:edit',
                                  'batch:task:list',
@@ -1048,6 +1057,7 @@ JOIN sys_menu permission_resource ON permission_resource.deleted = 0
                                        'monitor:cache:clear',
                                        'monitor:weblog:view',
                                        'monitor:weblog:level',
+                                       'monitor:diagnosis:view',
                                        'schedule:job:list',
                                        'schedule:job:edit',
                                        'batch:task:list',

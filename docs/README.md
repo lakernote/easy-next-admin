@@ -10,6 +10,7 @@
 | 2 | [功能与组件](features-and-components.md) | 产品、测试、前后端开发 | 当前内置功能、页面入口、权限码、组件用法和扩展方式 |
 | 3 | [架构与实现原理](architecture.md) | 后端、前端、架构开发 | 模块分层、请求链路、认证授权、数据权限、审计、工作流和调度原理 |
 | 4 | [编译与部署](deployment.md) | 运维、交付、开发负责人 | Maven/NPM 构建、JAR 部署、Nginx 静态部署、Docker 构建和生产配置 |
+| 4.1 | [智能助手](assistant.md) | 后端、前端、二开负责人 | Tool-Calling Agent 核心链路（叫法对照见 1.1）：Prompt 与上下文、Function Call 循环、Human in the Loop、协议示例、新增读/写 Tool |
 | 5 | [参考项目与借鉴边界](reference-projects.md) | 选型、贡献者、二开团队 | 说明参考了哪些项目的哪些功能、组件和设计边界 |
 
 ## 开源协作

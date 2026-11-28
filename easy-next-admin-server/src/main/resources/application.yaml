@@ -152,39 +152,31 @@ easy:
     web-log: ${EASY_FEATURE_WEB_LOG:true}
     monitor: ${EASY_FEATURE_MONITOR:true}
   assistant:
-    trace:
-      # 生产安全默认：不在 Trace 中记录 Prompt、Tool 参数和业务结果正文。
-      content-mode: ${EASY_ASSISTANT_TRACE_CONTENT_MODE:METADATA_ONLY}
-      max-payload-length: ${EASY_ASSISTANT_TRACE_MAX_PAYLOAD_LENGTH:16000}
-    runtime:
-      # 一次完整 Agent Turn 的 SSE 生命周期；独立于单次模型请求超时。
-      stream-timeout: ${EASY_ASSISTANT_STREAM_TIMEOUT:3m}
-      # SSE 注释心跳不会进入前端业务事件列表，只用于跨越网关/代理空闲超时。
-      heartbeat-interval: ${EASY_ASSISTANT_HEARTBEAT_INTERVAL:15s}
-      # 同一用户会话的分布式 Turn 锁租期；底层会自动续租，不限制完整 Agent 耗时。
-      conversation-turn-lock-lease: ${EASY_ASSISTANT_TURN_LOCK_LEASE:30s}
-      heartbeat-scheduler-pool-size: ${EASY_ASSISTANT_HEARTBEAT_THREADS:2}
-      executor:
-        # Agent 长耗时网络调用与普通 CRUD 线程池隔离，队列满时拒绝新任务而不是拖垮业务接口。
-        core-size: ${EASY_ASSISTANT_EXECUTOR_CORE_SIZE:8}
-        max-size: ${EASY_ASSISTANT_EXECUTOR_MAX_SIZE:32}
-        queue-capacity: ${EASY_ASSISTANT_EXECUTOR_QUEUE_CAPACITY:32}
-        await-termination-seconds: ${EASY_ASSISTANT_EXECUTOR_AWAIT_TERMINATION_SECONDS:60}
     model:
-      # 助手统一通过 OpenAI-compatible Chat Completions 执行原生 Tool Calling 和最终回复。
-      base-url: ${EASY_ASSISTANT_MODEL_BASE_URL:${AI_ASSISTANT_BASE_URL:https://dashscope.aliyuncs.com/compatible-mode/v1}}
+      # OpenAI Chat Completions 接口；也可指向兼容网关（需支持 Function Call）。
+      base-url: ${EASY_ASSISTANT_MODEL_BASE_URL:${AI_ASSISTANT_BASE_URL:https://api.openai.com/v1}}
       completions-path: ${EASY_ASSISTANT_MODEL_COMPLETIONS_PATH:${AI_ASSISTANT_COMPLETIONS_PATH:/chat/completions}}
       api-key: '${EASY_ASSISTANT_MODEL_API_KEY:${AI_ASSISTANT_API_KEY:}}'
-      model: ${EASY_ASSISTANT_MODEL_MODEL:${AI_ASSISTANT_MODEL:qwen-plus}}
-      timeout: ${EASY_ASSISTANT_MODEL_TIMEOUT:${AI_ASSISTANT_TURN_TIMEOUT:20s}}
-      temperature: ${EASY_ASSISTANT_MODEL_TEMPERATURE:0}
-      max-tokens: ${EASY_ASSISTANT_MODEL_MAX_TOKENS:800}
-      max-model-calls: ${EASY_ASSISTANT_MAX_MODEL_CALLS:6}
-      max-tool-calls: ${EASY_ASSISTANT_MAX_TOOL_CALLS:6}
-      # 允许模型读取 observation 后继续进行有界只读查询；1 表示保持单 Tool round。
-      max-read-tool-rounds: ${EASY_ASSISTANT_MAX_READ_TOOL_ROUNDS:3}
-      # 仅在 Provider 支持 response_format=json_schema 时开启；用户 API 的 reply 字段保持不变。
-      structured-output-enabled: ${EASY_ASSISTANT_STRUCTURED_OUTPUT_ENABLED:false}
+      model: ${EASY_ASSISTANT_MODEL_MODEL:${AI_ASSISTANT_MODEL:gpt-6.2-sol}}
+      timeout: ${EASY_ASSISTANT_MODEL_TIMEOUT:${AI_ASSISTANT_TURN_TIMEOUT:60s}}
+      # 推理强度 low / medium / high；非推理模型置空。
+      reasoning-effort: ${EASY_ASSISTANT_MODEL_REASONING_EFFORT:low}
+      # 推理模型只支持默认温度，保持为空；非推理模型可设为 0。
+      temperature: ${EASY_ASSISTANT_MODEL_TEMPERATURE:}
+      # 单次输出上限（含推理 Token）。
+      max-completion-tokens: ${EASY_ASSISTANT_MODEL_MAX_COMPLETION_TOKENS:4000}
+      # Tool 以 strict 模式发送（参数严格符合 Schema）；网关不支持时关闭。
+      strict-tools: ${EASY_ASSISTANT_STRICT_TOOLS:true}
+      # 逐字流式输出；模型服务不支持 stream 时关闭。
+      streaming-enabled: ${EASY_ASSISTANT_STREAMING_ENABLED:true}
+      # 一轮对话最多调用模型几次（Agent Loop 上限）。
+      max-steps: ${EASY_ASSISTANT_MAX_STEPS:5}
+    runtime:
+      stream-timeout: ${EASY_ASSISTANT_STREAM_TIMEOUT:3m}
+      heartbeat-interval: ${EASY_ASSISTANT_HEARTBEAT_INTERVAL:15s}
+      executor-core-size: ${EASY_ASSISTANT_EXECUTOR_CORE_SIZE:8}
+      executor-max-size: ${EASY_ASSISTANT_EXECUTOR_MAX_SIZE:32}
+      executor-queue-capacity: ${EASY_ASSISTANT_EXECUTOR_QUEUE_CAPACITY:32}
   spring:
     redis:
       database: ${EASY_REDIS_DATABASE:0}

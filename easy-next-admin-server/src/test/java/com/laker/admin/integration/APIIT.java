@@ -3,7 +3,7 @@ package com.laker.admin.integration;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.laker.admin.common.constant.EasyNextAdminConstants;
-import com.laker.admin.module.assistant.config.AssistantRuntimeConfiguration;
+import com.laker.admin.module.assistant.config.AssistantConfiguration;
 import com.laker.admin.module.system.dto.auth.AuthLoginRequest;
 import org.junit.jupiter.api.Test;
 import org.slf4j.MDC;
@@ -56,7 +56,7 @@ class APIIT {
     private ThreadPoolTaskExecutor easyThreadPool;
 
     @Autowired
-    @Qualifier(AssistantRuntimeConfiguration.STREAM_EXECUTOR_BEAN)
+    @Qualifier(AssistantConfiguration.STREAM_EXECUTOR_BEAN)
     private ThreadPoolTaskExecutor assistantStreamExecutor;
 
     @Test

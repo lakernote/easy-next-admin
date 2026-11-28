@@ -66,7 +66,7 @@ npm run build
 - 真实写操作和敏感查询必须使用 `@EasyPermission` 保护。
 - 关键业务动作优先接入 `@EasyAudit` 或审计采集器。
 - 数据权限相关查询要尊重当前用户、角色和部门范围，不要绕过数据范围上下文，除非是认证、初始化或明确的管理入口。
-- 新表结构通过 Flyway 迁移维护，保持 MySQL 初始化数据和本地开发说明一致。
+- 表结构和种子数据只维护单一 Flyway `V1` 初始化脚本（MySQL `V1__init.sql` 与 H2 `V1__init_h2.sql` 同步修改），不新增增量迁移；本地库需 `docker compose down -v` 后重建。
 - 新功能按 `module/<domain>` 分层，保持 controller、service、entity、mapper 边界清楚。
 
 ## 前端规则

@@ -26,7 +26,7 @@
 | 批处理任务 | `/batch/tasks` | `src/views/batch/BatchTaskView.vue`、`src/features/batch` | `module.batch` | `batch:task:list/manage` |
 | 流程中心 | `/workflow/*` | `src/views/workflow`、`src/features/workflow` | `module.workflow` | `workflow:*` |
 | 消息中心 | `/messages` | `src/views/message/MessageCenterView.vue` | `module.message` | `message:view/read` |
-| 智能助手 | `/assistant/chat`、`/assistant/debug` | `src/views/assistant`、`src/features/assistant` | `module.assistant` | 用户流式对话 `assistant:chat`；同步调试与 eval `assistant:debug` |
+| 智能助手 | `/assistant/chat`、全局助手抽屉 | `src/views/assistant`、`src/features/assistant` | `module.assistant` | 流式对话、历史会话、补参数/确认/选择卡片 `assistant:chat` |
 | 接口文档 | `/developer/api-docs` | `src/views/developer/ApiDocsView.vue` | `config.api`、springdoc-openapi | `developer:api-docs:view` |
 | 个人中心 | `/profile/security` | `src/views/profile/ProfileSecurityView.vue` | `module.system` | 登录用户可访问 |
 
@@ -46,7 +46,7 @@
 | 批处理任务 | 在 `/batch/tasks` 查看长任务进度、失败明细、执行 Worker 和租约，对运行中任务请求取消，并可按日期触发采购流程状态对账。 | `EasyBatchRunner` 提供 PageReader / ItemDecoder / Processor、参数、失败策略和固定账期分布式模式；准备者只执行一次 Reader，Worker 直接消费持久化 `input_json`，通过 Claim/Lease 动态分工并接管失效实例。一次执行由 `businessKey + runNo` 标识，终态历史不原地重置。 |
 | 工作流 | 在 `/workflow/start` 直接填写业务申请，在 `/workflow/tasks` 处理待办和查看我发起的流程，具备流程实例管理权限的管理员在 `/workflow/instances` 监控全部流程实例，在定义页维护轻量审批图。 | 流程定义保存图 JSON，并同步生成节点和连线结构化投影；启用、发布和发起前都会校验图结构；实例详情优先使用发起时快照，避免定义变更影响历史实例。流程实例页用纸张式申请单展示业务详情、申请人、单号和审批记录，并保留流程图和处理动态。审批节点支持任一人、全部、顺序三种审批方式，处理人规则支持指定成员、职能角色、发起人直属上级、发起人部门负责人、发起人上级部门负责人和发起人自选；节点配置里的转办、委派、加签、减签、退回开关会在运行时校验。抄送已读只能由接收人本人或超级管理员操作。参与人统一读取 `/api/system/users/assignees`，历史任务和历史抄送也参与可见性判断。 |
 | 消息中心 | 顶部铃铛显示未读数，`/messages` 处理流程、审计和任务消息。 | 消息接口集中在 `src/features/message/api.ts`，顶部铃铛使用 `headerMessages.ts`，避免布局组件直接写请求细节；流程催办消息带业务关联和任务中心跳转链接。消息中心只保留查看和已读处理。 |
-| 智能助手 | 普通用户在 `/assistant/chat` 进行多轮流式对话，实时看到后端上下文、模型和 Tool 阶段映射出的安全 Step；管理员在 `/assistant/debug` 同步运行并按执行链查看每一步真实输入输出、模型消息数组、Tool Schema、生成选项、供应商输出、Runtime 归一化结果、明确的 Agent 终止原因、Token、耗时和原始 JSON。同步调试与真实用户流遵守同一 Conversation State 语义，相同 `conversationId` 读取并写回同一会话，新建或重置测试才生成新会话。内置流程查询、待办查询、请假申请与请假单核对，以及待办同意/驳回 Tool。 | Spring AI 只负责模型与 Tool Calling 协议适配；项目自己的 Java Mini Runtime 负责单模型循环、有界 observation 驱动的多步只读规划、只读到写草稿的受限交接、权限、确认、同会话并发保护、分类重试、预算、幂等和结果合同。可信上下文确定性提供日期、时间、中文星期和时区；普通请求由同一个模型直接选择真实 Tool 并消费 observation，不经过 Router、参数抽取模型、输入审查模型、输出 critic，也不使用 Java 中文短语表或正则猜意图和审查自由文本；基础算术由主模型一次直答。最终回复可按 Provider 能力开启严格 JSON Schema，外部 `reply` 合同保持不变。历史对话以独立 `user/assistant` 消息发送，当前用户消息不与历史和状态拼成字符串。普通用户 Step 只含顺序、阶段和安全文案，不包含 Prompt、Tool 参数或内部 Payload；内部生命周期事件使用枚举，完整流程只由同步调试接口返回。版本化 eval 数据集同时约束质量、模型调用、Token 与总耗时。 |
+| 智能助手 | 一个最小但完整的 Tool-Calling Agent 示例（带 Human-in-the-Loop）：上下文组装 → Function Call 循环 → 写操作暂停等人确认。内置读 Tool `help_doc_search`（检索 `resources/assistant/help/*.md` 帮助文档，按小节切分、关键词打分，回答注明来源）和写 Tool `leave_apply`（起草请假申请，确认后走真实请假审批流）。Human in the Loop 支持补充参数（读/写 Tool 缺必填参数都会暂停，候选项可点选；选填参数不追问，按默认值处理）、确认、取消（可附理由）和模型发起的单选/多选；确认与取消直接调用 `/api/assistant/actions/decide`，不经过模型，按 `actionId` 防重复。SSE 返回 `progress` / `delta` / `done` / `error`，可随时停止。会话与消息存于 `ai_conversation` / `ai_message`，用户只能看到自己的会话。 | Spring AI 只做 OpenAI 兼容协议适配；Loop、暂停、确认由项目代码控制。新增读/写 Tool 只需实现 `ReadTool` / `WriteTool` 并注册为 Bean，详见 [智能助手](assistant.md)。对话入口按用户 20 次/分钟限流。 |
 | 接口文档 | 在 `/developer/api-docs` 内嵌查看 Swagger UI，也可新窗口打开 `/swagger-ui.html`。 | OpenAPI 入口默认只在 `local` profile 开启；前端开发代理同时转发 `/swagger-ui.html`、`/swagger-ui/*` 和 `/v3/api-docs`。 |
 | 个人中心 | 在 `/profile/security` 修改资料、头像和密码。 | 头像使用文件上传和裁剪，不让用户手填图片地址；无头像时使用姓名首字作为占位。 |
 
@@ -75,7 +75,7 @@
 | 批处理任务 | `/api/batch/tasks`、`/api/workflow/purchase/reconciliation` | `BatchTaskController`、`BatchTaskService`、`EasyBatchRunner`、`PurchaseStatusReconciliationService`、`BatchTaskView.vue` | 任务进度、失败明细、取消、分页/游标、不可变执行历史、持久化分区、多实例 Claim/Lease、自动续租、失效接管和采购状态对账。 |
 | 工作流 | `/api/workflow/*` | `module.workflow`、`WorkflowTaskCenterView.vue`、`WorkflowInstanceMonitorView.vue` | 流程定义、流程实例监控、待办、审批、转办、加签、催办和消息联动。 |
 | 消息中心 | `/api/messages` | `UserMessageController`、`UserMessageService`、`MessageCenterView.vue` | 未读数、流程消息、审计提醒、任务消息、前往业务详情。 |
-| 智能助手 | `/api/assistant/chat/messages/stream`、`/api/assistant/messages` | `AssistantController`、`AgentTurnService`、`AgentLoop`、`ModelMessageBuilder`、`ToolCallingModelClient`、`ToolDefinition`、`src/views/assistant` | 用户安全流式对话、同步完整诊断与 eval、结构化消息数组、权限过滤后的原生 Tool Calling、写操作确认和结构化运行时边界。 |
+| 智能助手 | `/api/assistant/chat/messages/stream`、`/api/assistant/actions/decide`、`/api/assistant/conversations/**` | `AssistantController`、`AssistantAgent`、`PromptBuilder`、`AgentLoop`、`ActionDecisionService`、`ToolRegistry`、`src/views/assistant` | 流式对话、Function Call 循环、写操作草稿与人工确认。 |
 | 接口文档 | `/swagger-ui.html`、`/v3/api-docs` | `OpenApiConfig`、`ApiDocsView.vue` | 按模块查看 OpenAPI 分组，开发调试时复制 Bearer token 后可在 Swagger UI 调用接口。 |
 | 个人中心 | `/api/profile/*` | `ProfileSecurityController`、`ProfileSecurityService`、`ProfileSecurityView.vue` | 资料维护、头像上传裁剪、改密、登录历史和本人会话治理。 |
 

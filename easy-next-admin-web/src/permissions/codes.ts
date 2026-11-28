@@ -14,8 +14,7 @@ export const PermissionCodes = {
     read: 'message:read'
   },
   assistant: {
-    chat: 'assistant:chat',
-    debug: 'assistant:debug'
+    chat: 'assistant:chat'
   },
   businessNumber: {
     list: 'business:number:list',

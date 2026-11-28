@@ -99,6 +99,7 @@ java \
 - 按企业安全策略配置会话超时：`EASY_AUTH_SESSION_IDLE_TIMEOUT` 默认 `30m`，`EASY_AUTH_SESSION_ABSOLUTE_TIMEOUT` 默认 `8h`。普通企业后台绝对超时通常为 8-12 小时，公网或高权限后台建议 4-8 小时。
 - 按真实前端域名覆盖 `easy.web.cors.allowed-origins` 或 `easy.web.cors.allowed-origin-patterns`，不要在生产环境继续使用本地开发 Origin，也不要开放 `*` 且携带凭证。
 - 按部署方式收紧 `easy.web.security-headers`：HTTPS 环境可开启 `hsts-enabled`，稳定资源路径后再配置 `content-security-policy`，避免本地 HTTP 和历史内联资源被误伤。
+- 智能助手：默认接入 OpenAI（`https://api.openai.com/v1`，模型 `gpt-6.2-sol`），只需配置 `EASY_ASSISTANT_MODEL_API_KEY`。可用 `EASY_ASSISTANT_MODEL_BASE_URL`、`EASY_ASSISTANT_MODEL_MODEL` 切换到其他 OpenAI-compatible 网关（含内网私有化部署）；推理参数 `EASY_ASSISTANT_MODEL_REASONING_EFFORT`（默认 `low`，非推理模型置空）、`EASY_ASSISTANT_MODEL_TEMPERATURE`（默认空，非推理模型建议 `0`）、`EASY_ASSISTANT_MODEL_MAX_COMPLETION_TOKENS`（默认 `4000`，含推理 token）；`EASY_ASSISTANT_STRICT_TOOLS`（默认 `true`）在网关不支持 strict Function Calling 时关闭；`EASY_ASSISTANT_STREAMING_ENABLED`（默认 `true`）在网关不支持流式时关闭；`EASY_ASSISTANT_MAX_STEPS`（默认 `5`）限制一轮最多调用模型次数。完整配置见 [智能助手](assistant.md#12-配置)。助手状态只存数据库，多实例部署无需额外配置。
 - 把 `/actuator/health` 暴露给负载均衡健康检查，其他 Actuator 端点按内网权限控制。
 - 使用反向代理统一接入 HTTPS、访问日志和限流策略。
 - 对公开生产环境，生产安全路线固定为服务端会话 + `HttpOnly; Secure; SameSite` Cookie，并为写接口配置 CSRF 防护；当前 Bearer token 方案只适合作为本地开发和前后端分离调试路线，不作为生产验收方案。

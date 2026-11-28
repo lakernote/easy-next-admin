@@ -94,7 +94,6 @@ public final class EasyPermissions {
 
     public static final class Assistant {
         public static final String CHAT = "assistant:chat";
-        public static final String DEBUG = "assistant:debug";
 
         private Assistant() {
         }

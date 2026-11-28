@@ -49,18 +49,15 @@ class PermissionSeedSqlTest {
         String mysqlSql = migrationSql(MYSQL_MIGRATION_DIR);
         String h2Sql = migrationSql(H2_MIGRATION_DIR);
         Set<String> componentPaths = componentPaths(mysqlSql);
-        assertThat(mysqlSql).contains("WHERE `id` IN (202607070104000005, 202607070104000004)");
-        assertThat(h2Sql).contains("WHERE id IN (202607070104000005, 202607070104000004)");
-        assertThat(componentPaths.remove(RETIRED_ASSISTANT_STREAM_DEBUG_VIEW))
-                .as("V1 历史菜单允许由 V2 明确下线，但不能要求已删除页面继续存在")
-                .isTrue();
-        assertThat(componentPaths.remove(RETIRED_ADVANCED_DIAGNOSIS_VIEW))
-                .as("V4 历史菜单允许由 V6 明确下线，但不能要求已删除页面继续存在")
-                .isTrue();
-        assertThat(Files.readString(MYSQL_MIGRATION_DIR.resolve("V6__remove_legacy_runtime_diagnostics.sql")))
-                .contains("monitor:diagnosis:advanced-view");
-        assertThat(Files.readString(H2_MIGRATION_DIR.resolve("V6__remove_legacy_runtime_diagnostics.sql")))
-                .contains("monitor:diagnosis:advanced-view");
+        for (String sql : Set.of(mysqlSql, h2Sql)) {
+            assertThat(sql)
+                    .as("已下线页面和权限不应再出现在单一 V1 初始化脚本中")
+                    .doesNotContain(RETIRED_ASSISTANT_STREAM_DEBUG_VIEW)
+                    .doesNotContain(RETIRED_ADVANCED_DIAGNOSIS_VIEW)
+                    .doesNotContain("monitor:diagnosis:advanced-view")
+                    .doesNotContain("202607070104000009")
+                    .contains("POST /api/assistant/actions/decide");
+        }
 
         assertThat(componentPaths)
                 .contains(

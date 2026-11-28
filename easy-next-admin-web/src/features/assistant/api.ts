@@ -1,35 +1,52 @@
 import request from '@/api/request'
 import { createTraceHeaders } from '@/api/trace'
-import { toData, type ApiResponse } from '@/api/types'
+import { toData, toPageResult, type ApiResponse, type PageApiResponse } from '@/api/types'
 import { useAuthStore } from '@/stores/auth'
 import type {
-  AssistantChatStreamEvent,
-  AssistantEntryResponse,
-  AssistantMessageRequest
+  ActionDecisionRequest,
+  ChatRequest,
+  ChatResponse,
+  ChatStreamEvent,
+  ConversationView,
+  MessageView
 } from './types'
 
-const ASSISTANT_MESSAGE_TIMEOUT_MS = 180_000
-const API_BASE_URL = normalizeApiBaseUrl(import.meta.env.VITE_API_BASE_URL || '/api')
+const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || '/api').replace(/\/+$/, '')
 
-/** 同步调试 / eval 入口：返回完整 Agent 流程和 Trace。 */
-export async function runAssistantDebugTurn(payload: AssistantMessageRequest) {
-  const response = await request.post<ApiResponse<AssistantEntryResponse>>('/assistant/messages', payload, {
-    // 助手入口会运行 Tool Calling 循环和工具执行，真实 LLM 网关抖动时不能沿用普通 CRUD 的 15s 超时。
-    timeout: ASSISTANT_MESSAGE_TIMEOUT_MS
+/** 确认 / 取消草稿：直接调后端执行，不经过模型。 */
+export async function decideAssistantAction(payload: ActionDecisionRequest) {
+  const response = await request.post<ApiResponse<ChatResponse>>('/assistant/actions/decide', payload, {
+    timeout: 60_000
   })
   return toData(response.data)
 }
 
-/** 普通用户入口：只接收安全进度和精简最终回复。 */
-export async function streamAssistantChatTurn(
-  payload: AssistantMessageRequest,
-  onEvent: (event: AssistantChatStreamEvent) => void,
+export async function pageAssistantConversations(params: { page?: number; limit?: number }) {
+  const response = await request.get<PageApiResponse<ConversationView>>('/assistant/conversations', { params })
+  return toPageResult(response.data)
+}
+
+export async function listAssistantMessages(conversationId: string) {
+  const response = await request.get<ApiResponse<MessageView[]>>(`/assistant/conversations/${conversationId}/messages`)
+  return toData(response.data)
+}
+
+export async function deleteAssistantConversation(conversationId: string) {
+  const response = await request.delete<ApiResponse<void>>(`/assistant/conversations/${conversationId}`)
+  return toData(response.data)
+}
+
+/**
+ * 发送一条消息并读取 SSE 流。axios 不支持流式读取，所以这里用 fetch。
+ * 传入的 signal 被 abort 后连接断开，服务端在下一次推送时发现断连并停止本轮（不落库）。
+ */
+export async function streamAssistantChat(
+  payload: ChatRequest,
+  onEvent: (event: ChatStreamEvent) => void,
   signal?: AbortSignal
 ) {
   const auth = useAuthStore()
-  if (!auth.accessToken) {
-    throw new Error('请先登录后再使用智能助手')
-  }
+  if (!auth.accessToken) throw new Error('请先登录后再使用智能助手')
   const response = await fetch(`${API_BASE_URL}/assistant/chat/messages/stream`, {
     method: 'POST',
     headers: {
@@ -41,80 +58,48 @@ export async function streamAssistantChatTurn(
     body: JSON.stringify(payload),
     signal
   })
-
-  if (!response.ok || !response.body) {
-    throw new Error(await responseErrorMessage(response))
-  }
+  if (!response.ok || !response.body) throw new Error(await errorMessage(response))
 
   const reader = response.body.getReader()
   const decoder = new TextDecoder('utf-8')
   let buffer = ''
-  let terminalEventReceived = false
-  const emitEvent = (event: AssistantChatStreamEvent) => {
+  let finished = false
+  const emit = (event: ChatStreamEvent) => {
     onEvent(event)
-    if (event.event === 'done' || event.event === 'error') {
-      terminalEventReceived = true
-    }
+    if (event.event === 'done' || event.event === 'error') finished = true
   }
-  while (true) {
+  while (!finished) {
     const { done, value } = await reader.read()
     if (done) break
-    buffer += decoder.decode(value, { stream: true })
-    buffer = consumeSseBuffer(buffer, emitEvent)
-    if (terminalEventReceived) {
-      await reader.cancel().catch(() => undefined)
-      break
-    }
+    buffer = consumeSseBuffer(buffer + decoder.decode(value, { stream: true }), emit)
   }
-  buffer += decoder.decode()
-  if (!terminalEventReceived) {
-    consumeSseBuffer(buffer, emitEvent, true)
+  if (finished) {
+    await reader.cancel().catch(() => undefined)
+  } else {
+    consumeSseBuffer(buffer + decoder.decode(), emit, true)
   }
 }
 
-function consumeSseBuffer(
-  buffer: string,
-  onEvent: (event: AssistantChatStreamEvent) => void,
-  flush = false
-) {
-  const normalized = buffer.replace(/\r\n/g, '\n')
-  const blocks = normalized.split('\n\n')
-  const pending = flush ? '' : blocks.pop() || ''
-  blocks.forEach((block) => {
-    const event = parseSseBlock(block)
-    if (event) onEvent(event)
+/** 按空行切分 SSE 块，返回未完整的尾巴。 */
+export function consumeSseBuffer(buffer: string, onEvent: (event: ChatStreamEvent) => void, flush = false) {
+  const blocks = buffer.replace(/\r\n/g, '\n').split('\n\n')
+  const rest = flush ? '' : blocks.pop() || ''
+  blocks.forEach(block => {
+    const data = block
+      .split('\n')
+      .filter(line => line.startsWith('data:'))
+      .map(line => line.slice(5).trimStart())
+      .join('\n')
+    if (data) onEvent(JSON.parse(data) as ChatStreamEvent)
   })
-  return pending
+  return rest
 }
 
-function parseSseBlock(block: string): AssistantChatStreamEvent | null {
-  const dataLines: string[] = []
-  let eventName = ''
-  block.split('\n').forEach((line) => {
-    if (line.startsWith('event:')) {
-      eventName = line.slice('event:'.length).trim()
-    }
-    if (line.startsWith('data:')) {
-      dataLines.push(line.slice('data:'.length).trimStart())
-    }
-  })
-  if (!dataLines.length) return null
-  const parsed = JSON.parse(dataLines.join('\n')) as AssistantChatStreamEvent
-  return {
-    ...parsed,
-    event: parsed.event || eventName || 'message'
-  }
-}
-
-async function responseErrorMessage(response: Response) {
+async function errorMessage(response: Response) {
   try {
-    const body = await response.json() as ApiResponse
+    const body = (await response.json()) as ApiResponse
     return body.message || `助手请求失败：${response.status}`
   } catch {
     return `助手请求失败：${response.status}`
   }
-}
-
-function normalizeApiBaseUrl(value: string) {
-  return value.replace(/\/+$/, '')
 }

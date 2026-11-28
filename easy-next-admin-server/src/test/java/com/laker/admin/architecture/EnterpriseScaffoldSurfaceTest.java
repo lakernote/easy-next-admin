@@ -226,7 +226,7 @@ class EnterpriseScaffoldSurfaceTest {
         String threadPoolConfig = Files.readString(
                 Path.of("src/main/java/com/laker/admin/config/thread/EasyThreadPoolConfig.java"));
         String assistantRuntimeConfig = Files.readString(
-                Path.of("src/main/java/com/laker/admin/module/assistant/config/AssistantRuntimeConfiguration.java"));
+                Path.of("src/main/java/com/laker/admin/module/assistant/config/AssistantConfiguration.java"));
         String mdcExecutor = Files.readString(
                 Path.of("src/main/java/com/laker/admin/infrastructure/thread/EasyNextAdminMdcThreadPoolExecutor.java"));
         String serverSources = readSourceTree(Path.of("src/main/java/com/laker/admin"));

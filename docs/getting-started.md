@@ -74,7 +74,7 @@ mvn spring-boot:run
 - 服务端口：`8080`
 - 数据库：`jdbc:mysql://localhost:3306/easy-next-admin`；本地默认 URL 带 `createDatabaseIfNotExist=true`
 - 默认 profile：`local`
-- Flyway：启动时自动执行 `db/migration/V1__init.sql`
+- Flyway：启动时自动执行 `db/migration/V1__init.sql`。演示项目只维护这一份初始化脚本（H2 测试对应 `db/migration-h2/V1__init_h2.sql`），表结构或种子数据变化直接改 V1；拉取到 V1 变更后需重建本地库，例如 `docker compose down -v && docker compose up -d`
 - OpenAPI：`http://127.0.0.1:8080/swagger-ui.html`
 
 本地默认使用 root 演示账号，因此数据库不存在时可以自动创建，再由 Flyway 初始化。若通过 `MYSQL_URL` 覆盖默认连接，需要自行保留 `createDatabaseIfNotExist=true`，或者提前创建数据库。这个便利能力只属于 `local` profile；生产环境应由 DBA 预建库并给应用账号授予目标 schema 内的最小权限，不授予全局建库权限。

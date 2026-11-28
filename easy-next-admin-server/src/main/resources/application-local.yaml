@@ -33,11 +33,6 @@ spring:
       pool:
         size: 4
 easy:
-  assistant:
-    trace:
-      # 本地调试页需要理解模型输入输出，但仍统一脱敏并限制单个 Payload 长度。
-      content-mode: ${EASY_ASSISTANT_TRACE_CONTENT_MODE:SANITIZED_CONTENT}
-      max-payload-length: ${EASY_ASSISTANT_TRACE_MAX_PAYLOAD_LENGTH:100000}
   spring:
     redis:
       database: ${EASY_REDIS_DATABASE:0}

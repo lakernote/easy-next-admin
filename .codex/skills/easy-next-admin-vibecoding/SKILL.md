@@ -46,7 +46,7 @@ For skill or agent-entry changes, read:
 | Backend endpoint | Standard `Response<T>` / `PageResponse<T>`, `@EasyPermission`, audit for important writes, service boundary, DTO instead of persistence entity exposure. |
 | Frontend page | Feature API wrapper and types, loading/empty/error states, no raw Axios in views, `v-permission` for restricted buttons. |
 | Menu or permission | `EasyPermissions`, `PermissionCodes`, MySQL `sys_menu`, H2 seed SQL, role permission seed, dynamic `component_path`. |
-| Database schema | Flyway migration, MySQL/H2 test compatibility, docs or local startup notes when behavior changes. |
+| Database schema | Edit the single Flyway V1 script (MySQL `V1__init.sql` + H2 `V1__init_h2.sql`), no incremental migrations; MySQL/H2 test compatibility, docs or local startup notes when behavior changes. |
 | Workflow behavior | Runtime service, task policy/dispatcher/navigator, message sync, instance/detail views, workflow tests. |
 | Docs | Only describe implemented, runnable, verifiable capabilities. Put speculative work in issues or design notes. |
 | Skill/agent guide | Keep trigger metadata concise, update `agents/openai.yaml`, avoid duplicating long docs, run skill validation. |

@@ -1,210 +1,97 @@
-export interface AssistantMessageRequest {
+/** 与服务端 com.laker.admin.module.assistant.dto 一一对应，协议说明见 docs/assistant.md。 */
+
+/** 一轮对话的结局：直接回答 / 等补充参数 / 等确认 / 等选择 / 失败。 */
+export type ChatStatus = 'ANSWERED' | 'NEED_INPUT' | 'NEED_CONFIRM' | 'NEED_CHOICE' | 'FAILED'
+
+export interface ChatRequest {
   message: string
-  conversationId?: string | number | null
+  /** 为空表示新建会话 */
+  conversationId?: string | null
 }
 
-export type AssistantChatStatus =
-  | 'COMPLETED'
-  | 'AWAITING_INPUT'
-  | 'AWAITING_CONFIRMATION'
-  | 'PARTIALLY_COMPLETED'
-  | 'FAILED'
-  | 'INDETERMINATE'
-  | 'BLOCKED'
-
-export interface AssistantChatResponse {
-  runId: string
-  conversationId: string | number
-  reply: string
-  status: AssistantChatStatus
-}
-
-export interface AssistantVisibleToolSnapshot {
-  toolNames: string[]
-  toolCount: number
-  reason?: string | null
-}
-
-export interface ToolInputFieldSnapshot {
-  key: string
-  label: string
-  type: string
-  format: string
-  description: string
-  required: boolean
-  options: string[]
-  optionLabels?: Record<string, string>
-}
-
-export interface AssistantToolArgumentSnapshot {
-  key: string
-  label: string
+export interface ToolOption {
   value: string
-  displayValue: string
+  label: string
 }
 
-export interface ToolExecutionPlanSnapshot {
-  status: string
-  toolName?: string | null
-  readOnly: boolean
-  filledArguments: AssistantToolArgumentSnapshot[]
-  missingParameters: ToolInputFieldSnapshot[]
-  reason?: string | null
-  missingEvidence: string[]
-  actionId?: string | null
-  toolCallId?: string | null
-  steps: ToolExecutionStepSnapshot[]
-}
-
-export interface ToolExecutionStepSnapshot {
-  sequence: number
-  type: string
-  status: string
-  toolName?: string | null
-  description?: string | null
-  inputKeys: string[]
-  outputKeys: string[]
-  observation?: string | null
-}
-
-export interface AssistantToolExecutionSnapshot {
-  status: string
-  toolName?: string | null
-  artifactType?: string | null
-  summary?: string | null
-  data?: unknown
-}
-
-export interface AssistantTokenUsageSnapshot {
-  promptTokens: number
-  completionTokens: number
-  totalTokens: number
-  cachedPromptTokens: number
-  reasoningTokens: number
-}
-
-export interface AssistantModelCallTimingSnapshot {
-  mode: 'SYNCHRONOUS' | 'STREAMING'
-  totalDurationMs: number
-  requestPreparationDurationMs: number
-  providerRoundTripDurationMs: number
-  responseProcessingDurationMs: number
-  timeToFirstTokenDurationMs?: number | null
-  generationDurationMs?: number | null
-}
-
-export interface AssistantModelCallSnapshot {
+/** 一个待填参数；options 非空时渲染成可点选项。 */
+export interface ActionInput {
   name: string
-  model: string
-  status: string
-  timing: AssistantModelCallTimingSnapshot
-  tokenUsage: AssistantTokenUsageSnapshot
-  requestPayload?: unknown
-  responsePayload?: unknown
-  errorMessage?: string | null
+  label: string
+  options: ToolOption[]
 }
 
-export interface AssistantToolCallSnapshot {
-  toolCallId: string
-  name: string
-  phase: 'READ' | 'PREPARE' | 'EXECUTE'
-  status: string
-  durationMs: number
-}
-
-export interface AssistantTraceStepSnapshot {
-  sequence: number
-  name: string
-  component: string
+/**
+ * 等用户处理的 Tool 调用（Human in the Loop 卡片）。
+ * missing：缺的必填参数，读 / 写 Tool 都可能有；为空且 write=true 时可确认。
+ * optional：还没填的选填参数，只做提示，不影响确认。
+ */
+export interface PendingAction {
+  id: string
+  tool: string
   title: string
-  purpose: string
-  status: string
-  durationMs: number
-  tokenUsage: AssistantTokenUsageSnapshot
-  summary?: string | null
-  inputPayload?: unknown
-  outputPayload?: unknown
-  modelCalls: AssistantModelCallSnapshot[]
-  toolCalls: AssistantToolCallSnapshot[]
+  write: boolean
+  /** 本次 Tool 调用参数（与参数 Schema 同形） */
+  args: Record<string, unknown>
+  /** 仅 NEED_CONFIRM：确认后交给 commit 的参数 */
+  commitArgs: Record<string, unknown>
+  fields: Array<{ label: string; value: string }>
+  missing: ActionInput[]
+  optional: ActionInput[]
+  expiresAt?: string | null
 }
 
-export interface AssistantLatencyBreakdownSnapshot {
-  totalDurationMs: number
-  modelDurationMs: number
-  modelRequestPreparationDurationMs: number
-  modelProviderRoundTripDurationMs: number
-  modelResponseProcessingDurationMs: number
-  toolDurationMs: number
-  runtimeDurationMs: number
-  modelCallCount: number
-  toolCallCount: number
+/** 模型发起的选择题，用户点选后把选项文字作为下一条消息发送。 */
+export interface UserChoice {
+  question: string
+  options: string[]
+  multiple: boolean
 }
 
-export interface AssistantTraceSnapshot {
-  totalDurationMs: number
-  latency: AssistantLatencyBreakdownSnapshot
-  tokenUsage: AssistantTokenUsageSnapshot
-  steps: AssistantTraceStepSnapshot[]
+export interface ChatResponse {
+  conversationId: string
+  status: ChatStatus
+  reply: string
+  action?: PendingAction | null
+  choice?: UserChoice | null
+  /** 本轮结束后会话上仍待处理的卡片 id，前端以它为准决定哪张卡片有按钮 */
+  activeActionId?: string | null
 }
 
-export interface AssistantTimeSnapshot {
-  zoneId: string
-  requestInstant: string
-  today: string
-  now: string
+/** SSE 事件：progress / delta 带 text，done 带 response，error 带 text。 */
+export interface ChatStreamEvent {
+  event: 'progress' | 'delta' | 'done' | 'error'
+  text?: string | null
+  response?: ChatResponse | null
 }
 
-export type AgentTerminationReason =
-  | 'FINAL_RESPONSE'
-  | 'WAITING_FOR_INPUT'
-  | 'WAITING_FOR_CONFIRMATION'
-  | 'BLOCKED'
-  | 'TOOL_CALL_LIMIT'
-  | 'DUPLICATE_TOOL_CALL'
-  | 'MODEL_CALL_LIMIT'
-  | 'MODEL_ERROR'
-  | 'MODEL_MAX_TOKENS'
-  | 'MODEL_CONTENT_FILTERED'
-  | 'MODEL_REFUSED'
-  | 'MODEL_PAUSED'
-  | 'MODEL_PROTOCOL_ERROR'
+export type ActionDecision = 'CONFIRM' | 'CANCEL'
 
-export interface AssistantEntryResponse {
-  phase: string
-  runId: string
-  traceId: string
-  conversationId?: string | number | null
-  normalizedMessage: string
-  reply?: string | null
-  terminationReason: AgentTerminationReason
-  tools: AssistantVisibleToolSnapshot
-  plan: ToolExecutionPlanSnapshot
-  execution: AssistantToolExecutionSnapshot
-  trace: AssistantTraceSnapshot
-  time: AssistantTimeSnapshot
+export interface ActionDecisionRequest {
+  conversationId: string
+  actionId: string
+  decision: ActionDecision
+  reason?: string
 }
 
-export type AssistantChatPhase =
-  | 'PREPARING'
-  | 'THINKING'
-  | 'USING_TOOL'
-  | 'SAVING'
-  | 'COMPLETED'
-  | 'FAILED'
-
-export interface AssistantChatStreamEvent {
-  event: 'progress' | 'done' | 'error'
-  step: string
-  sequence: number
-  phase: AssistantChatPhase
-  message: string
-  response?: AssistantChatResponse | null
+export interface ConversationView {
+  id: string
+  title: string
+  lastMessageAt: string
 }
 
-export interface AssistantChatProgressItem {
-  step: string
-  sequence: number
-  phase: AssistantChatPhase
-  message: string
-  state: 'running' | 'completed'
+export interface MessageView {
+  id: string
+  role: 'USER' | 'ASSISTANT'
+  content: string
+  status?: ChatStatus | null
+  action?: PendingAction | null
+  /** 卡片是否仍是会话当前待处理的草稿 */
+  actionActive: boolean
+  choice?: UserChoice | null
+  createdAt: string
+}
+
+export function isConfirmable(action: PendingAction) {
+  return action.write && action.missing.length === 0
 }

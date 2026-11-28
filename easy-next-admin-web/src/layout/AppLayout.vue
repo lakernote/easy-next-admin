@@ -116,6 +116,16 @@
         </div>
 
         <div class="header-actions">
+          <button
+            v-if="assistantDrawerAvailable"
+            class="icon-button"
+            type="button"
+            aria-label="打开智能助手"
+            title="智能助手"
+            @click="assistantDrawerVisible = true"
+          >
+            <el-icon><ChatDotRound /></el-icon>
+          </button>
           <el-popover
             v-model:visible="noticePopoverVisible"
             trigger="click"
@@ -183,11 +193,36 @@
       </el-main>
     </el-container>
   </el-container>
+
+  <el-drawer
+    v-if="assistantDrawerAvailable"
+    v-model="assistantDrawerVisible"
+    class="assistant-drawer"
+    title="智能助手"
+    direction="rtl"
+    size="min(440px, 100vw)"
+    append-to-body
+  >
+    <template #header>
+      <div class="assistant-drawer-head">
+        <strong>智能助手</strong>
+        <div>
+          <el-button link type="primary" @click="assistantPanelRef?.startNewConversation()">新对话</el-button>
+          <el-button link type="primary" @click="openAssistantPage">全屏</el-button>
+        </div>
+      </div>
+    </template>
+    <AssistantChatPanel
+      ref="assistantPanelRef"
+      compact
+    />
+  </el-drawer>
 </template>
 
 <script setup lang="ts">
 import {
   Bell,
+  ChatDotRound,
   Expand,
   Fold,
   Search
@@ -204,6 +239,7 @@ import { PermissionCodes } from '@/permissions/codes'
 import UserAvatar from '@/components/avatar/UserAvatar.vue'
 import SidebarMenuNode from './SidebarMenuNode.vue'
 import TagsView from './TagsView.vue'
+import AssistantChatPanel from '@/views/assistant/components/AssistantChatPanel.vue'
 import { resolveSidebarIcon } from './sidebarIconResolver'
 import { buildSidebarMenus, sidebarMenuIndex, type SidebarMenuItem } from './sidebarMenus'
 import { firstAuthorizedPath, firstAuthorizedRoute } from '@/router/dynamicRoutes'
@@ -218,6 +254,12 @@ const mobileMenuVisible = ref(false)
 const quickPath = ref('')
 const loggingOut = ref(false)
 const noticePopoverVisible = ref(false)
+const ASSISTANT_PAGE_PATH = '/assistant/chat'
+const assistantDrawerVisible = ref(false)
+const assistantPanelRef = ref<InstanceType<typeof AssistantChatPanel>>()
+const assistantDrawerAvailable = computed(() =>
+  auth.hasAnyPermission([PermissionCodes.assistant.chat]) && route.path !== ASSISTANT_PAGE_PATH
+)
 const noticeLoading = ref(false)
 const headerUnreadCount = ref<MessageUnreadCount>({ total: 0 })
 const headerMessages = ref<MessageItem[]>([])
@@ -448,4 +490,29 @@ watch([homeTag, authorizedTagPaths], ([tag, paths]) => {
 onUnmounted(() => {
   window.removeEventListener('resize', syncSidebarForViewport)
 })
+
+function openAssistantPage() {
+  assistantDrawerVisible.value = false
+  void router.push(ASSISTANT_PAGE_PATH)
+}
 </script>
+
+<style>
+.assistant-drawer .el-drawer__header {
+  margin-bottom: 0;
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--el-border-color-lighter);
+}
+
+.assistant-drawer .el-drawer__body {
+  padding: 0;
+  overflow: hidden;
+}
+
+.assistant-drawer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+</style>
