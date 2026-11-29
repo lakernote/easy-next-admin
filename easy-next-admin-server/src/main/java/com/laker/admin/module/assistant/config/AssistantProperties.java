@@ -30,7 +30,7 @@ public class AssistantProperties {
         private Duration timeout = Duration.ofSeconds(60);
         /** 推理强度 low / medium / high；为空不发送（非推理模型需置空）。 */
         private String reasoningEffort = "none";
-        /** 为空不发送。推理模型只支持默认值，不要设置；非推理模型做 Tool 调用建议 0。 */
+        /** 为空不发送。OpenAI 新模型不要设置；reasoning-effort 置空的普通模型建议 0。 */
         private Double temperature;
         /** 单次输出上限（Responses: max_output_tokens；Chat Completions: max_completion_tokens），含思考 Token。 */
         private Integer maxCompletionTokens = 4000;
