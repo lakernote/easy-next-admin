@@ -81,7 +81,7 @@ public class AssistantController {
     @Operation(summary = "发送消息，SSE 返回 progress / delta / done / error 事件")
     public SseEmitter chat(@Valid @RequestBody ChatRequest request) {
         AuthPrincipal principal = EasySecurityContext.getPrincipal();
-        AgentContext context = contextOf(principal, request.conversationId());
+        AgentContext context = contextOf(principal);
         SseEmitter emitter = new SseEmitter(runtime.getStreamTimeout().toMillis());
         SseAgentListener listener = new SseAgentListener(emitter);
         try {
@@ -114,7 +114,7 @@ public class AssistantController {
     @EasyAudit(module = "智能助手", action = "确认或取消草稿")
     @Operation(summary = "确认或取消写操作草稿，不经过模型")
     public Response<ChatResponse> decide(@Valid @RequestBody ActionDecisionRequest request) {
-        AgentContext context = contextOf(EasySecurityContext.getPrincipal(), request.conversationId());
+        AgentContext context = contextOf(EasySecurityContext.getPrincipal());
         return Response.ok(decisionService.decide(request, context));
     }
 
@@ -142,9 +142,9 @@ public class AssistantController {
         return Response.ok();
     }
 
-    private static AgentContext contextOf(AuthPrincipal principal, Long conversationId) {
+    private static AgentContext contextOf(AuthPrincipal principal) {
         String name = principal.getNickName() == null || principal.getNickName().isBlank()
                 ? principal.getUserName() : principal.getNickName();
-        return new AgentContext(principal.getUserId(), name, conversationId, ZonedDateTime.now());
+        return new AgentContext(principal.getUserId(), name, ZonedDateTime.now());
     }
 }

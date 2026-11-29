@@ -3,6 +3,7 @@ package com.laker.admin.module.assistant.agent;
 import com.laker.admin.infrastructure.json.EasyJsonCodec;
 import com.laker.admin.module.assistant.conversation.AiMessage;
 import com.laker.admin.module.assistant.hitl.PendingAction;
+import com.laker.admin.module.assistant.hitl.UserChoice;
 import org.springframework.ai.chat.messages.AssistantMessage;
 import org.springframework.ai.chat.messages.Message;
 import org.springframework.ai.chat.messages.SystemMessage;
@@ -44,9 +45,11 @@ public class PromptBuilder {
             - 参数只填用户说过的、或能从对话直接得出的值（如把问题提炼成检索词），不知道的一律传 null，不要猜。
             - 缺参数时直接调用工具，不要先用文字追问：【必填】参数为 null 时系统会弹出卡片让用户补充，
               【选填】参数为 null 时系统按默认值处理。
-            - 运行上下文中 pendingAction 不为空，表示有一次等用户补充或确认的工具调用：用户补充或修改信息时，
+            - 运行上下文中有 pendingAction，表示有一次等用户补充或确认的工具调用：用户补充或修改信息时，
               把 pendingAction.args 与新信息合并，重新调用 pendingAction.tool。
             - 工具返回 {"ok":false,"error":...} 时，按错误信息修正参数重试，或向用户说明原因。
+            - 工具返回 status 为 NEED_INPUT / NEED_CONFIRM，表示系统已弹出卡片等用户处理，卡片的提示语和本轮未办理的事项
+              由系统固定展示：此时你只需总结本轮查到的信息，不要复述卡片。
             - 相对时间（“明天”“下周一”“下午”）按运行上下文里的 now 换算成具体时间。
             - 没有合适的工具时，直接说明暂不支持，不要编造结果。
 
@@ -76,14 +79,30 @@ public class PromptBuilder {
         for (AiMessage message : history) {
             messages.add(AiMessage.USER.equals(message.getRole())
                     ? new UserMessage(message.getContent())
-                    : new AssistantMessage(message.getContent()));
+                    : new AssistantMessage(assistantText(message)));
         }
         messages.add(new SystemMessage("## 运行上下文\n" + json.toJson(contextJson(context, pending))));
         messages.add(new UserMessage(userMessage));
         return messages;
     }
 
-    /** 运行上下文，例：{"now":"2026-07-08 10:30","weekday":"星期三","timezone":"Asia/Shanghai","user":"张三","pendingAction":null} */
+    /**
+     * 历史里的助手消息。选择题要带上选项，否则用户回“第二个”“都要”时模型不知道指什么。
+     * 例：“你想了解哪一项？\n选项：1. 请假天数怎么计算；2. 请假审批流程（单选）”
+     */
+    String assistantText(AiMessage message) {
+        if (!AgentResult.Status.NEED_CHOICE.name().equals(message.getStatus()) || message.getCardJson() == null) {
+            return message.getContent();
+        }
+        UserChoice choice = json.fromJson(message.getCardJson(), UserChoice.class);
+        StringBuilder text = new StringBuilder(message.getContent()).append("\n选项：");
+        for (int i = 0; i < choice.options().size(); i++) {
+            text.append(i == 0 ? "" : "；").append(i + 1).append(". ").append(choice.options().get(i));
+        }
+        return text.append(choice.multiple() ? "（可多选）" : "（单选）").toString();
+    }
+
+    /** 运行上下文，例：{"now":"2026-07-08 10:30","weekday":"星期三","timezone":"Asia/Shanghai","user":"张三"}；有草稿时多一个 pendingAction。 */
     Map<String, Object> contextJson(AgentContext context, PendingAction pending) {
         Map<String, Object> map = new LinkedHashMap<>();
         map.put("now", context.now().format(NOW));
@@ -91,9 +110,7 @@ public class PromptBuilder {
         map.put("weekday", context.now().getDayOfWeek().getDisplayName(TextStyle.FULL, Locale.CHINA));
         map.put("timezone", context.now().getZone().getId());
         map.put("user", context.userName());
-        if (pending == null) {
-            map.put("pendingAction", null);
-        } else {
+        if (pending != null) {
             Map<String, Object> action = new LinkedHashMap<>();
             action.put("tool", pending.tool());
             action.put("status", pending.status());

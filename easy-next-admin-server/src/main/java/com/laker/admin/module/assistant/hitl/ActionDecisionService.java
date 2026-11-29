@@ -21,7 +21,7 @@ import java.time.LocalDateTime;
  * <pre>
  * 1. 校验会话归属 + actionId 与会话当前卡片一致；CONFIRM 还要求卡片可确认
  * 2. CAS 清除卡片（并发/重复点击只有一次成功）
- * 3. CONFIRM → WriteTool.commit(commitArgs)；CANCEL → 不执行
+ * 3. CONFIRM → WriteTool.commit(args)（重新校验后写入）；CANCEL → 不执行
  * 4. 保存“用户动作 + 结果”两条消息
  * </pre>
  * 整个方法一个事务：commit 抛异常时草稿清除一起回滚，用户可以重试或取消。
@@ -60,7 +60,11 @@ public class ActionDecisionService {
                     .map(WriteTool.class::cast)
                     .orElseThrow(() -> new BusinessException("工具不存在：" + action.tool()));
             userText = "确认「" + action.title() + "」";
-            reply = tool.commit(action.commitArgs(), context);
+            try {
+                reply = tool.commit(action.args(), context);
+            } catch (IllegalArgumentException e) {
+                throw new BusinessException(e.getMessage());
+            }
         } else {
             userText = "取消「" + action.title() + "」" + (hasText(request.reason()) ? "：" + request.reason() : "");
             reply = "已取消「" + action.title() + "」" + (action.write() ? "，没有提交任何数据。" : "。");

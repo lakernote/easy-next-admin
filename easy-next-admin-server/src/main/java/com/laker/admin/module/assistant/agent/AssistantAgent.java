@@ -28,11 +28,9 @@ public class AssistantAgent {
         this.loop = loop;
     }
 
-    /** @param context conversationId 可为空，本方法会补上 */
-    public ChatResponse chat(ChatRequest request, AgentContext context, AgentListener listener) {
+    public ChatResponse chat(ChatRequest request, AgentContext ctx, AgentListener listener) {
         // 1. 读状态：会话、历史、待处理草稿
-        AiConversation conversation = conversations.openOrNew(request.conversationId(), context.userId(), request.message());
-        AgentContext ctx = new AgentContext(context.userId(), context.userName(), conversation.getId(), context.now());
+        AiConversation conversation = conversations.openOrNew(request.conversationId(), ctx.userId(), request.message());
         PendingAction pending = conversations.pendingAction(conversation, ctx.now().toLocalDateTime());
 
         // 2. 组装上下文

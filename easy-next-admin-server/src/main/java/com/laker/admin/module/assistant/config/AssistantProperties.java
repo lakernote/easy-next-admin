@@ -15,19 +15,24 @@ public class AssistantProperties {
 
     @Data
     public static class Model {
-        /** OpenAI Chat Completions 接口地址；也可指向兼容网关。 */
+        /**
+         * 调用哪种接口：{@code responses}（默认，OpenAI Responses API，GPT‑6.2 等新模型的 Tool 调用只支持它）
+         * 或 {@code chat-completions}（Chat Completions，兼容各类 OpenAI 兼容网关和本地模型）。
+         */
+        private String api = "responses";
         private String baseUrl = "https://api.openai.com/v1";
+        private String responsesPath = "/responses";
         private String completionsPath = "/chat/completions";
         /** 为空时不发送 Authorization 头（本地模型）。 */
         private String apiKey;
-        private String model = "gpt-6.2-sol";
+        private String model = "gpt-6-luna";
         /** 单次模型调用超时；推理模型会先“思考”，不宜太短。 */
         private Duration timeout = Duration.ofSeconds(60);
         /** 推理强度 low / medium / high；为空不发送（非推理模型需置空）。 */
-        private String reasoningEffort = "low";
+        private String reasoningEffort = "none";
         /** 为空不发送。推理模型只支持默认值，不要设置；非推理模型做 Tool 调用建议 0。 */
         private Double temperature;
-        /** 单次输出上限（max_completion_tokens），推理模型的思考 Token 也计入。 */
+        /** 单次输出上限（Responses: max_output_tokens；Chat Completions: max_completion_tokens），含思考 Token。 */
         private Integer maxCompletionTokens = 4000;
         /** Tool 定义是否以 strict 模式发送（OpenAI 推荐开启）；模型网关不支持时关闭。 */
         private boolean strictTools = true;

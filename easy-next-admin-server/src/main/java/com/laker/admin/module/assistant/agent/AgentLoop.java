@@ -31,21 +31,27 @@ import java.util.function.Consumer;
  *     reply = llm.chat(messages, tools)              // 最后一步不给 tools，强制模型总结
  *     if reply 没有 tool_calls: return ANSWERED(reply.text)
  *     messages += assistant(tool_calls)
- *     for call in reply.tool_calls:                  // 通常 1 个；有多个时按顺序处理，遇到暂停即返回，其余丢弃
- *         参数不是 JSON / Tool 不存在 → messages += tool(错误); continue      // 让模型自己修正
- *         ask_user_choice           → return NEED_CHOICE                    // 暂停，等用户点选（选项不合法则回填错误）
- *         args = 补上选填参数的默认值                                        // 选填缺失永远不暂停
- *         缺必填参数（读写一样）     → return NEED_INPUT                     // 暂停，先问用户，不执行 Tool
- *         ReadTool                  → messages += tool(结果); continue        // 继续循环
- *         WriteTool                 → prepare() → return NEED_CONFIRM       // 暂停，等用户确认
- *                                     参数非法 → messages += tool(错误); continue
+ *     for call in reply.tool_calls:                  // 模型可能一次给多个调用（并行调用），按顺序处理
+ *         参数不是 JSON / Tool 不存在 → messages += tool(错误)        // 让模型自己修正
+ *         会出卡（选择题 / 缺必填 / 写）且本轮已有 card → messages += tool(“未执行”)，记入 skipped  // 不执行 prepare
+ *         ask_user_choice           → return NEED_CHOICE              // 问题本身就是回复
+ *         缺必填参数（读写一样）     → card = NEED_INPUT
+ *         ReadTool                  → messages += tool(结果)          // 读没有副作用，照常执行
+ *         WriteTool                 → prepare() → card = NEED_CONFIRM；参数非法 → messages += tool(错误)
+ *     if card:
+ *         summary = 本轮查到过数据 ? llm.chat(messages, 无 tools) : ""    // 只在有内容要组织时多调一次
+ *         return card 的状态 + summary + 系统固定提示（核对/补充 + skipped）
  * </pre>
+ * 卡片状态（“确认前不会提交”“还需补充 xx”“另有 xx 未办理”）由后端固定生成，模型的文字不能覆盖。
+ * 一个会话同时只有一张卡片。
  */
 @Slf4j
 @Component
 public class AgentLoop {
     private static final TypeReference<Map<String, Object>> MAP = new TypeReference<>() {
     };
+    /** AssistantMessage 上保存模型原始 output 的属性名，Responses 客户端下次请求原样回传（含加密推理）。 */
+    public static final String RAW_OUTPUT = "rawOutput";
 
     private final LlmClient llm;
     private final ToolRegistry tools;
@@ -59,10 +65,18 @@ public class AgentLoop {
         this.maxSteps = Math.max(1, properties.getModel().getMaxSteps());
     }
 
+    /** 本轮的状态：至多一张卡片、是否查到过数据、因已有卡片而跳过的事项。 */
+    private static final class Turn {
+        PendingAction card;
+        boolean readData;
+        final List<String> skipped = new ArrayList<>();
+    }
+
     public AgentResult run(List<Message> prompt, AgentContext context, AgentListener listener) {
         List<Message> messages = new ArrayList<>(prompt);
         List<ToolSpec> specs = new ArrayList<>(tools.specs());
         specs.add(UserChoice.SPEC);
+        Turn turn = new Turn();
 
         for (int step = 1; step <= maxSteps; step++) {
             checkCancelled(listener);
@@ -78,20 +92,25 @@ public class AgentLoop {
                     .toolCalls(reply.toolCalls().stream()
                             .map(c -> new AssistantMessage.ToolCall(c.id(), "function", c.name(), c.arguments()))
                             .toList())
+                    .properties(reply.rawOutput().isEmpty() ? Map.of() : Map.of(RAW_OUTPUT, reply.rawOutput()))
                     .build());
             for (LlmClient.ToolCall call : reply.toolCalls()) {
-                AgentResult pause = handle(call, context, listener, messages);
-                if (pause != null) {
-                    return pause;
+                UserChoice choice = handle(call, context, listener, messages, turn);
+                if (choice != null) {
+                    return AgentResult.ask(choice);
                 }
+            }
+            if (turn.card != null) {
+                String summary = turn.readData ? summarize(messages, listener) : "";
+                return AgentResult.waitFor(turn.card, summary, turn.skipped);
             }
         }
         return AgentResult.answered("这个问题步骤较多，我没能在限定步数内完成，请换个说法或拆小一点再试。");
     }
 
-    /** 处理一个 tool_call：返回非 null 表示需要人介入，Loop 暂停；返回 null 表示结果已回填，继续循环。 */
-    private AgentResult handle(LlmClient.ToolCall call, AgentContext context, AgentListener listener,
-                               List<Message> messages) {
+    /** 处理一个 tool_call：结果回填到 messages、卡片记到 turn；只有选择题需要立刻返回。 */
+    private UserChoice handle(LlmClient.ToolCall call, AgentContext context, AgentListener listener,
+                              List<Message> messages, Turn turn) {
         Map<String, Object> args;
         try {
             args = parseArgs(call.arguments());
@@ -100,8 +119,12 @@ public class AgentLoop {
             return null;
         }
         if (UserChoice.SPEC.name().equals(call.name())) {
+            if (turn.card != null) {
+                skip(messages, call, UserChoice.SPEC.title(), turn);
+                return null;
+            }
             try {
-                return AgentResult.ask(UserChoice.from(args));
+                return UserChoice.from(args);
             } catch (IllegalArgumentException e) {
                 observe(messages, call, error(e.getMessage()));
                 return null;
@@ -113,33 +136,60 @@ public class AgentLoop {
             return null;
         }
         ToolSpec spec = tool.spec();
+        // 选填：没给就用默认值，不追问；必填：缺了就出卡让用户补（读写一致）
+        args = spec.withDefaults(args);
+        boolean missing = !spec.missing(args).isEmpty();
+        if ((missing || tool instanceof WriteTool) && turn.card != null) {
+            skip(messages, call, spec.title(), turn);
+            return null;
+        }
         listener.progress("调用工具：" + spec.title());
 
-        // 选填：没给就用默认值，不追问；必填：缺了就暂停问用户（读写一致）
-        args = spec.withDefaults(args);
-        if (!spec.missing(args).isEmpty()) {
-            return AgentResult.waitFor(PendingAction.needInput(spec, tool instanceof WriteTool, args,
+        if (missing) {
+            setCard(messages, call, turn, PendingAction.needInput(spec, tool instanceof WriteTool, args,
                     context.now().toLocalDateTime()));
-        }
-
-        if (tool instanceof ReadTool read) {
+        } else if (tool instanceof ReadTool read) {
             try {
                 Object data = read.execute(args, context);
                 observe(messages, call, result(true, "data", data == null ? Map.of() : data));
+                turn.readData = true;
             } catch (RuntimeException e) {
                 log.warn("Read tool {} failed: {}", spec.name(), e.getMessage());
                 observe(messages, call, error(e.getMessage()));
             }
-            return null;
+        } else {
+            try {
+                List<WriteTool.Field> fields = ((WriteTool) tool).prepare(args, context);
+                setCard(messages, call, turn, PendingAction.needConfirm(spec, args, fields, context.now().toLocalDateTime()));
+            } catch (IllegalArgumentException e) {
+                observe(messages, call, error(e.getMessage()));
+            }
         }
+        return null;
+    }
 
-        WriteTool write = (WriteTool) tool;
+    /** 卡片作为 Tool 结果告诉模型：已弹给用户、尚未执行，提示语由系统负责。 */
+    private void setCard(List<Message> messages, LlmClient.ToolCall call, Turn turn, PendingAction card) {
+        turn.card = card;
+        observe(messages, call, result(true, "data", Map.of("status", card.status().name(),
+                "message", "卡片已弹给用户，尚未执行；卡片的提示语由系统固定展示，你不用再复述")));
+    }
+
+    private void skip(List<Message> messages, LlmClient.ToolCall call, String title, Turn turn) {
+        turn.skipped.add(title);
+        observe(messages, call, error("本轮已有一张待用户处理的卡片，此调用未执行；系统会提示用户处理完卡片后再办"));
+    }
+
+    /** 本轮查到过数据又出了卡：再调一次模型（不给 tools）组织查到的内容；失败返回空串，只展示固定提示。 */
+    private String summarize(List<Message> messages, AgentListener listener) {
+        listener.progress("正在整理回复");
         try {
-            WriteTool.Draft draft = write.prepare(args, context);
-            return AgentResult.waitFor(PendingAction.needConfirm(spec, args, draft, context.now().toLocalDateTime()));
-        } catch (IllegalArgumentException e) {
-            observe(messages, call, error(e.getMessage()));
-            return null;
+            return llm.chat(messages, List.of(), delta(listener)).text();
+        } catch (CancellationException e) {
+            throw e;
+        } catch (RuntimeException e) {
+            log.warn("Model failed after pending action: {}", e.getMessage());
+            return "";
         }
     }
 

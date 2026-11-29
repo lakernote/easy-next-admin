@@ -153,15 +153,19 @@ easy:
     monitor: ${EASY_FEATURE_MONITOR:true}
   assistant:
     model:
-      # OpenAI Chat Completions 接口；也可指向兼容网关（需支持 Function Call）。
+      # responses：OpenAI Responses API（默认，GPT-6.2 等新模型的 Tool 调用只支持它）；
+      # chat-completions：Chat Completions，用于 OpenAI 兼容网关 / 本地模型。
+      api: ${EASY_ASSISTANT_MODEL_API:responses}
       base-url: ${EASY_ASSISTANT_MODEL_BASE_URL:${AI_ASSISTANT_BASE_URL:https://api.openai.com/v1}}
+      responses-path: ${EASY_ASSISTANT_MODEL_RESPONSES_PATH:/responses}
       completions-path: ${EASY_ASSISTANT_MODEL_COMPLETIONS_PATH:${AI_ASSISTANT_COMPLETIONS_PATH:/chat/completions}}
       api-key: '${EASY_ASSISTANT_MODEL_API_KEY:${AI_ASSISTANT_API_KEY:}}'
-      model: ${EASY_ASSISTANT_MODEL_MODEL:${AI_ASSISTANT_MODEL:gpt-6.2-sol}}
+      model: ${EASY_ASSISTANT_MODEL_MODEL:${AI_ASSISTANT_MODEL:gpt-6-luna}}
       timeout: ${EASY_ASSISTANT_MODEL_TIMEOUT:${AI_ASSISTANT_TURN_TIMEOUT:60s}}
-      # 推理强度 low / medium / high；非推理模型置空。
-      reasoning-effort: ${EASY_ASSISTANT_MODEL_REASONING_EFFORT:low}
-      # 推理模型只支持默认温度，保持为空；非推理模型可设为 0。
+      # 推理开关：none = 关闭推理（默认，够用、快、便宜）；low / medium / high = 开启推理；
+      # 置空 = 不发推理参数（老模型、国产模型、vLLM 等不认识该参数时用）。
+      reasoning-effort: ${EASY_ASSISTANT_MODEL_REASONING_EFFORT:none}
+      # 为空则不发送。OpenAI 新模型保持为空；不认识推理参数的普通模型可设为 0。
       temperature: ${EASY_ASSISTANT_MODEL_TEMPERATURE:}
       # 单次输出上限（含推理 Token）。
       max-completion-tokens: ${EASY_ASSISTANT_MODEL_MAX_COMPLETION_TOKENS:4000}

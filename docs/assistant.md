@@ -160,8 +160,10 @@ module/assistant
 │   ├── AgentLoop               Function Call 循环
 │   ├── AgentResult             一轮的结局：ANSWERED / NEED_INPUT / NEED_CONFIRM / NEED_CHOICE / FAILED
 │   ├── LlmClient               模型接口（便于测试替换）
-│   ├── SpringAiLlmClient       基于 Spring AI 的 OpenAI 兼容实现
-│   ├── AgentContext            本轮上下文：用户、会话、当前时间
+│   ├── OpenAiHttpLlmClient     两个实现共用的 HTTP / SSE 部分
+│   ├── OpenAiResponsesLlmClient 默认实现：OpenAI Responses API（GPT‑6.2 等新模型的 Tool 调用只支持它）
+│   ├── OpenAiChatCompletionsLlmClient 备选实现：Chat Completions（兼容网关 / 本地模型）
+│   ├── AgentContext            本轮上下文：用户、当前时间
 │   └── AgentListener           进度 / 增量文本 / 是否已停止
 ├── hitl/                       ★ Human in the Loop
 │   ├── PendingAction           写操作草稿（补参数卡片 / 确认卡片）
@@ -195,7 +197,8 @@ module/assistant
  │ ◀── progress "正在思考" ───│     3. AgentLoop.run
  │ ◀── delta "…" ─────────────│          ├─ 调模型（流式）
  │ ◀── progress "调用工具…" ──│          ├─ 执行读 Tool，结果喂回模型，继续
- │                            │          └─ 写 Tool / 选择题 → 暂停
+ │                            │          ├─ 缺参数 / 写 Tool → 出卡片；本轮查到过数据才再调一次模型总结
+│                            │          └─ 选择题 → 直接暂停
  │                            │     4. 保存：用户消息、助手消息、新草稿
  │ ◀── done {ChatResponse} ───│
  │                            │
@@ -235,6 +238,22 @@ return ChatResponse(conversationId, result)
 
 > 兼容性提示：OpenAI、Anthropic 都接受这种中途的 system 消息。如果改接 Qwen3.5 等对话模板只允许 `messages[0]` 一条 system 的模型，需要把运行上下文合并到 `[0]` 的末尾。
 
+**历史与运行上下文的分工（不重复）**
+
+两处都和“等用户”有关，但职责不同：**历史记录用户看到了什么，不会再改；运行上下文记录现在的状态，每轮由服务端重新生成。**
+
+| 信息 | 历史消息里 | 运行上下文里 | 为什么这样放 |
+| --- | --- | --- | --- |
+| 草稿（NEED_INPUT / NEED_CONFIRM） | 只有给用户看的一句话：`「请假申请」还需要补充：请假事由。` | `pendingAction`：`tool`、`status`、`args`、`missing` | 草稿有生命周期：会被补参改写，会过期，会被确认或取消。历史里那句话说完就不变了，可能已经过时；模型合并参数只能以运行上下文为准。草稿被确认、取消或过期后，`pendingAction` 变成 `null`，模型就知道不用再管它 |
+| 选择题（NEED_CHOICE） | 问题 + 选项：`你想了解哪一项？\n选项：1. …；2. …（单选）` | 不放 | 选择题没有状态：不过期，不需要确认，用户回答就是一条普通消息，靠对话本身就能接上。不需要服务端额外记“在等选择” |
+
+因此同一份信息不会出现两次：草稿的结构化参数只在运行上下文里，选择题的选项只在历史里。历史里那句“还需要补充：请假事由”和 `missing` 字段有一点重叠，这是刻意保留的：它是对话的自然记录，让模型知道上一轮说过什么。
+
+反例，为什么不这样做：
+
+- **把草稿参数也写进历史**：旧草稿的参数会一直留在历史里，用户改过参数或取消以后，模型可能拿旧值合并。
+- **把选择题放进运行上下文**：要像草稿一样存一份状态，还要处理什么时候清掉（用户点了、换话题了、又问了别的），复杂度增加却没有收益。
+
 ### 4.1 SYSTEM_PROMPT（原文）
 
 ```text
@@ -245,9 +264,11 @@ return ChatResponse(conversationId, result)
 - 参数只填用户说过的、或能从对话直接得出的值（如把问题提炼成检索词），不知道的一律传 null，不要猜。
 - 缺参数时直接调用工具，不要先用文字追问：【必填】参数为 null 时系统会弹出卡片让用户补充，
   【选填】参数为 null 时系统按默认值处理。
-- 运行上下文中 pendingAction 不为空，表示有一次等用户补充或确认的工具调用：用户补充或修改信息时，
+- 运行上下文中有 pendingAction，表示有一次等用户补充或确认的工具调用：用户补充或修改信息时，
   把 pendingAction.args 与新信息合并，重新调用 pendingAction.tool。
 - 工具返回 {"ok":false,"error":...} 时，按错误信息修正参数重试，或向用户说明原因。
+- 工具返回 status 为 NEED_INPUT / NEED_CONFIRM，表示系统已弹出卡片等用户处理，卡片的提示语和本轮未办理的事项
+  由系统固定展示：此时你只需总结本轮查到的信息，不要复述卡片。
 - 相对时间（“明天”“下周一”“下午”）按运行上下文里的 now 换算成具体时间。
 - 没有合适的工具时，直接说明暂不支持，不要编造结果。
 
@@ -284,11 +305,11 @@ return ChatResponse(conversationId, result)
 
 ### 4.2 运行上下文 JSON
 
-作为本轮问题前的一条 system 消息。无草稿时：
+作为本轮问题前的一条 system 消息。无草稿时（没有 `pendingAction` 字段）：
 
 ```json
 ## 运行上下文
-{"now":"2026-07-08 10:30","weekday":"星期三","timezone":"Asia/Shanghai","user":"张三","pendingAction":null}
+{"now":"2026-07-08 10:30","weekday":"星期三","timezone":"Asia/Shanghai","user":"张三"}
 ```
 
 有未完成草稿时（上一轮缺了时间和事由）：
@@ -321,6 +342,7 @@ return ChatResponse(conversationId, result)
 - 只取最近 12 条（6 轮）`status != FAILED` 的消息，按 id 排序。
 - 只有文本：Tool 调用的中间过程（tool_calls、tool 结果）**不存、不回放**。下一轮如需最新数据，模型重新调用 Tool。这让历史很短，也避免旧的 Tool 结果误导模型。
 - 草稿的跨轮信息不靠历史，而是靠 `pendingAction`（结构化、可信）。
+- 唯一的例外是选择题：`status=NEED_CHOICE` 的助手消息回放时，会把 `card_json` 里的选项拼在问题后面，例如 `你想了解哪一项？\n选项：1. 请假天数怎么计算；2. 请假审批流程（单选）`。这样用户手打“第二个”“两个都要”时，模型也知道指的是什么（见 7.5）。
 
 ## 5. Function Call Loop
 
@@ -328,37 +350,67 @@ return ChatResponse(conversationId, result)
 
 ```text
 specs = 所有业务 Tool 的 ToolSpec + ask_user_choice
+turn  = {card: null, readData: false, skipped: []}        // 本轮状态：至多一张卡、是否查到过数据、跳过的事项
 for step in 1..maxSteps(默认 5):
     if 用户已停止: throw CancellationException            // 不落库
     progress(step == 1 ? "正在思考" : "正在整理结果")
     reply = llm.chat(messages, step == maxSteps ? [] : specs, onDelta)   // 最后一步不给 Tool，逼模型总结
     if reply.toolCalls 为空:
         return ANSWERED(reply.text)
-    messages += assistant(tool_calls)                     // 协议要求：先追加带 tool_calls 的 assistant 消息
-    for call in reply.toolCalls:
+    messages += assistant(tool_calls, rawOutput)          // 协议要求：先追加带 tool_calls 的 assistant 消息
+    for call in reply.toolCalls:                          // 模型可能一次给多个调用（并行调用），按顺序处理
         args = JSON 解析(call.arguments)，去掉 null 值
         解析失败          → messages += tool({"ok":false,"error":"参数不是合法 JSON 对象"})；continue
-        ask_user_choice   → 问题为空或选项不是 2~6 个 → messages += tool({"ok":false,"error":...})；continue
-                            否则 return NEED_CHOICE(choice)                   // ⏸ 等用户点选
         Tool 不存在       → messages += tool({"ok":false,"error":"不存在工具 xxx"})；continue
+        会出卡（选择题 / 缺必填 / 写）且 turn.card 已有
+                          → turn.skipped += 名称
+                            messages += tool({"ok":false,"error":"本轮已有一张待用户处理的卡片，此调用未执行…"})；continue
+                                                                              // 在 prepare() 之前跳过，不做无用功
+        ask_user_choice   → 问题为空或选项不是 2~6 个 → messages += tool({"ok":false,"error":...})；continue
+                            否则 return NEED_CHOICE(choice)                   // ⏸ 问题本身就是回复，直接返回
         args = spec.withDefaults(args)                                       // 选填：补默认值，不追问
-        缺必填参数（读写一致）→ return NEED_INPUT(PendingAction.needInput)    // ⏸ 等用户补充
-        ReadTool          → data = execute(args)
-                            messages += tool({"ok":true,"data":data})        // ▶ 继续循环
+        缺必填参数（读写一致）→ turn.card = PendingAction.needInput
+                            messages += tool({"ok":true,"data":{"status":"NEED_INPUT","message":"卡片已弹给用户，尚未执行；…不用再复述"}})
+        ReadTool          → data = execute(args)；messages += tool({"ok":true,"data":data})；turn.readData = true
                             异常 → messages += tool({"ok":false,"error":msg})
-        WriteTool:
-            draft = prepare(args)                                            // 不写库
-                            → return NEED_CONFIRM(PendingAction.needConfirm)  // ⏸ 等用户确认
-            参数非法(IllegalArgumentException) → messages += tool({"ok":false,"error":msg})  // 让模型修正
+        WriteTool         → fields = prepare(args)                           // 不写库
+                            成功 → turn.card = PendingAction.needConfirm，回填同上（status=NEED_CONFIRM）
+                            参数非法(IllegalArgumentException) → messages += tool({"ok":false,"error":msg})  // 让模型修正
+    if turn.card != null:                                 // ⏸ 出卡：本批调用处理完就返回
+        summary = turn.readData ? llm.chat(messages, [], onDelta).text : ""  // 只有查到过数据才多调一次；失败返回 ""
+        return card.status + reply(summary + 固定提示)
 return ANSWERED("这个问题步骤较多，我没能在限定步数内完成…")
 ```
 
-一次回复里有多个 tool_calls 时：按顺序处理，遇到需要暂停的（NEED_INPUT / NEED_CONFIRM / NEED_CHOICE）立即返回，**同一回复中剩余的调用被丢弃**。原因是一个会话同时只有一张待处理卡片，且暂停后本轮的中间消息不落库，下一轮模型会根据新上下文重新决定。典型例子“查下请假规则再帮我请明天的假”：若模型并行调用两个 Tool 且写 Tool 在前，查询会被丢弃，用户处理完卡片后可以再问。
+**回复 = 模型总结（可选）+ 系统固定提示**（`AgentResult.waitFor`）：
+
+```text
+固定提示  NEED_CONFIRM → 已生成「请假申请」草稿，请核对后点击“确认”，确认前不会提交。
+          NEED_INPUT   → 「请假申请」还需要补充：开始时间、结束时间、请假事由。
+          有 skipped   → 再追加：另有 1 项本轮未办理（请假申请），请先处理这张卡片，再告诉我继续。
+reply     = summary 为空 ? 固定提示 : summary + "\n\n" + 固定提示
+```
+
+| 情况 | 模型调用 | 回复 |
+| --- | --- | --- |
+| 单个动作（起草、补参数），本轮没查数据 | 不再调用 | 只有固定提示，卡片立刻返回 |
+| 一句话里既问又办（“年假怎么算？顺便帮我请下周一到周三”） | 出卡后再调一次（不给 Tool）总结 | 查到的规则 + 固定提示（见 8.5 S5a） |
+| 一句话要办两件写操作（并行调用两次 `leave_apply`） | 不再调用 | 第一件出卡；第二件在 `prepare()` 前跳过，固定提示写明“另有 1 项本轮未办理”（见 8.5 S5b） |
+| 写在前、读在后（`[leave_apply, help_doc_search]`） | 再调一次总结 | 读照常执行，结果进入总结。“未执行”只针对会再出一张卡的调用，与顺序无关 |
+| 选择题和其他调用同时出现 | — | 选择题在卡片之前：直接返回选择题，后面的调用不处理（已执行的读结果不展示），用户选完后模型带着原话重新规划；选择题在卡片之后：记为未办理 |
+| 总结那次模型调用失败 | 已调用 | 只返回固定提示，卡片照常保存 |
+
+为什么这样设计：
+
+- **状态由后端说，内容由模型说。** “确认前不会提交”“还需补充 xx”“另有 xx 未办理”是安全相关的事实，必须稳定，所以由代码拼出，模型的文字只能放在前面、不能替代它。
+- **只在有内容要组织时多调一次。** 最常见的单个动作直接返回，不让用户多等一次模型；只有“查规则＋起草”这种组合，才需要模型把查到的内容讲给用户。
+- **第二张卡在 `prepare()` 前跳过。** 反正不会展示，不浪费一次校验，也避免它的报错干扰回复。
+- 选择题不走总结：问题和选项本身就是回复。一个会话同时只有一张卡片。
 
 三个关键点：
 
 1. **Tool 结果格式统一**：成功 `{"ok":true,"data":...}`，失败 `{"ok":false,"error":"..."}`。错误也回填给模型，让它自己改参数重试或向用户解释，而不是直接报错结束。
-2. **暂停 = 返回**：补参数、确认和选择题都不会在 Loop 里“等”，而是直接返回一个非 ANSWERED 的结局，状态存进数据库；用户的下一次操作是一次新的 HTTP 请求。这让 Loop 无状态、易测试。
+2. **暂停 = 返回**：补参数、确认和选择题都不会在 Loop 里“等”，而是返回一个非 ANSWERED 的结局，状态存进数据库；用户的下一次操作是一次新的 HTTP 请求。这让 Loop 无状态、易测试。
 3. **步数上限**：防止模型无限调用 Tool；最后一步不提供 Tool，模型只能输出文字。
 
 `LlmClient` 只有一个方法，测试里可以用脚本化的假实现替换（见 `AgentLoopTest`）：
@@ -369,7 +421,59 @@ record Reply(String text, List<ToolCall> toolCalls) {}
 record ToolCall(String id, String name, String arguments) {}
 ```
 
-`SpringAiLlmClient` 关闭了 Spring AI 的自动 Tool 执行（`internalToolExecutionEnabled(false)`），Tool 只用来告诉模型“有哪些函数”，执行完全由 `AgentLoop` 控制。
+两种实现，通过 `easy.assistant.model.api` 切换（见 12.1）：
+
+| 实现 | `api` | 接口 | 适用 |
+| --- | --- | --- | --- |
+| `OpenAiResponsesLlmClient` | `responses`（默认） | `POST {base-url}/responses` | OpenAI 官方模型。GPT‑6.2 Astra / Sol 的迁移指南写明 Tool 调用**必须**走 Responses API |
+| `OpenAiChatCompletionsLlmClient` | `chat-completions` | `POST {base-url}/chat/completions` | OpenAI 兼容网关、本地模型（vLLM、Ollama 等）、旧模型 |
+
+两者只做协议转换，都不执行 Tool，执行完全由 `AgentLoop` 控制。HTTP 部分放在父类 `OpenAiHttpLlmClient`（非流式用 `RestClient`，流式用 `WebClient` 读 SSE），子类只写三个方法：`request` 组请求体、`parse` 解析整段响应、`aggregate` 合并流式事件。没有引入模型 SDK，协议一眼可见。
+
+**Responses：**
+
+```text
+消息数组                     → Responses input 条目
+system                       → {"role":"developer","content":"…"}        // 新模型推荐用 developer 角色
+user / assistant 文本        → {"role":"user|assistant","content":"…"}
+assistant 的 tool_call       → 该次响应的原始 output 条目原样回传（rawOutput）：
+                               {"type":"reasoning","encrypted_content":"…"}, {"type":"function_call","call_id":"call_1",…}
+tool 结果                    → {"type":"function_call_output","call_id":"call_1","output":"{\"ok\":true,…}"}
+
+请求：{model, input, tools:[{type:"function",name,description,parameters,strict}],
+       reasoning:{effort}, include:["reasoning.encrypted_content"],     // 这两项只在 reasoning-effort 非空时发送
+       max_output_tokens, store:false, stream:true}
+流式事件：response.output_text.delta → 逐字推给前端；response.completed → 从 response.output 取文本和 function_call，
+          有 function_call 时把全部 output 条目存为 Reply.rawOutput
+```
+
+`store:false` 表示无状态调用：每次都发完整消息数组，与 Chat Completions 用法一致，便于对照。
+
+**推理条目要回传。** 推理模型调用 Tool 时，响应里除了 `function_call` 还有 `reasoning` 条目。OpenAI 官方要求把它们连同 Tool 结果一起发回去，模型才能接着之前的推理继续，否则同一轮第 2 步要重新推理：更慢、更贵、效果更差。无状态模式下 `reasoning` 条目自带 `encrypted_content`（加密的推理内容，OpenAI 端不保存；`include` 是为兼容老模型，开启推理时才发）。做法很简单：
+
+1. `parse` 把有 `function_call` 的响应的全部 `output` 条目原样存进 `Reply.rawOutput`；
+2. `AgentLoop` 追加 assistant 消息时把它放进消息属性 `rawOutput`；
+3. `input()` 遇到带 `rawOutput` 的 assistant 消息，直接原样回传这些条目，不再自己拼 `function_call`。
+
+只在同一轮内回传；历史消息只存文字，跨轮不回传推理（OpenAI 对跨轮的旧推理条目本来也会忽略）。默认关闭推理（`none`）或用普通模型时，响应里没有推理条目，回传的就只是 `function_call`，这段逻辑自然不起作用。Chat Completions 不返回推理条目，`rawOutput` 为空，照常按 `tool_calls` 拼。
+
+**Chat Completions：**
+
+```text
+消息数组                     → Chat Completions messages
+system                       → {"role":"system","content":"…"}
+user / assistant 文本        → {"role":"user|assistant","content":"…"}
+assistant 的 tool_call       → {"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"help_doc_search","arguments":"{…}"}}]}
+tool 结果                    → {"role":"tool","tool_call_id":"call_1","content":"{\"ok\":true,…}"}
+
+请求：{model, messages, tools:[{type:"function",function:{name,description,parameters,strict}}],
+       reasoning_effort, max_completion_tokens, stream:true}
+流式分片：choices[0].delta.content → 逐字推给前端；choices[0].delta.tool_calls → 按 index 归并
+```
+
+流式时一个 tool_call 会拆成多片：首片带 `id` 和 `name`，后续只带 `arguments` 片段，靠 `index` 区分是第几个调用；有的网关（如 Ollama）还会把多个调用放进同一片。按 `index` 归并能同时兼容两种情况，LangChain4j、OpenAI 官方 SDK 也是这样做的。（早期版本用 Spring AI 1.1.8 的 `OpenAiChatModel`，它的流式合并遇到同一片里有多个调用会直接抛 `Currently only one tool call is supported per message!`，所以换成了自己解析。）
+
+**并行调用**：两种接口都不传 `parallel_tool_calls`，用 OpenAI 默认值（允许）。模型可以一次回复要求多个 Tool，例如同时检索和起草，少一次模型往返；`AgentLoop` 按顺序逐个处理，遇到卡片的规则见上面的“出卡片 = 一次普通的 Tool 结果”。
 
 ## 6. Tool 协议：读 Tool 与写 Tool
 
@@ -381,17 +485,16 @@ interface ReadTool  extends AssistantTool {
 }
 
 interface WriteTool extends AssistantTool {
-    Draft  prepare(Map<String, Object> args, AgentContext ctx);   // 校验 + 生成草稿，不写库；非法参数抛 IllegalArgumentException
-    String commit (Map<String, Object> args, AgentContext ctx);   // 用户确认后执行，args = Draft.args，不再经过模型
-    record Draft(List<Field> fields, Map<String, Object> args) {}
+    List<Field> prepare(Map<String, Object> args, AgentContext ctx); // 校验 + 生成卡片字段，不写库；非法参数抛 IllegalArgumentException
+    String      commit (Map<String, Object> args, AgentContext ctx); // 用户确认后执行；args 与 prepare 是同一份（存在草稿里）
     record Field(String label, String value) {}
 }
 ```
 
 为什么写 Tool 要拆成两步：
 
-- `prepare` 由模型触发，参数可能是模型“编”的，所以只做校验和计算（例如请假天数），产出**给人看的字段**和**规范化后的参数**。
-- `commit` 由人触发，参数来自服务端保存的草稿 `Draft.args`，不再经过模型，所以“确认什么就执行什么”。
+- `prepare` 由模型触发，参数可能是模型“编”的，所以只做校验和计算（例如请假天数），产出**给人看的字段**。
+- `commit` 由人触发，参数是服务端草稿里保存的同一份 `args`，不再经过模型，所以“确认什么就执行什么”。`commit` 会**再校验一次**（解析逻辑与 `prepare` 共用），防止草稿期间规则变化或数据被篡改。
 
 ### 6.1 ToolSpec → 发给模型的 tools JSON
 
@@ -402,66 +505,60 @@ new ToolSpec("leave_apply", "请假申请", "为当前用户起草请假申请�
     ...));
 ```
 
-`label` 和 `options[].label` 给人看（卡片上显示），`name` / `description` / `enum` 给模型看。`ToolSpec.jsonSchema()` 生成参数 Schema，`SpringAiLlmClient` 包成 `FunctionTool` 并带上 `"strict": true`；写 Tool 的 description 由 `ToolRegistry` 自动加“【写操作】”前缀。
+`label` 和 `options[].label` 给人看（卡片上显示），`name` / `description` / `enum` 给模型看。`ToolSpec.jsonSchema()` 生成参数 Schema，`LlmClient` 实现按接口格式包装并带上 `"strict": true`；写 Tool 的 description 由 `ToolRegistry` 自动加“【写操作】”前缀。
 
-实际发给 OpenAI 的 `tools`（与代码生成结果逐字一致，仅 enum 省略了部分值）：
+实际发给 OpenAI Responses API 的 `tools`（与代码生成结果逐字一致，仅 enum 省略了部分值；Chat Completions 格式只是把 `name / description / parameters / strict` 再包进一层 `"function": {…}`）：
 
 ```json
 [
   {
     "type": "function",
-    "function": {
-      "name": "help_doc_search",
-      "description": "检索本系统的帮助文档（功能入口、操作步骤、业务规则）。用户问“怎么做、在哪里、是什么、有什么规则”等产品使用问题时调用；闲聊或要办理业务时不要调用。只根据返回的 hits 回答，并在末尾注明“来源：《doc》”；hits 为空时如实说明帮助文档里没有相关说明。",
-      "parameters": {
-        "type": "object",
-        "properties": {
-          "query": {"type": ["string", "null"],  "description": "【必填】检索关键词，提炼用户问题中的名词，例如“请假 审批 流程”"},
-          "topK":  {"type": ["integer", "null"], "description": "【选填，默认 3】返回的文档片段数，1~5。用户要求“多给几条”时再调大，否则传 null"}
-        },
-        "required": ["query", "topK"],
-        "additionalProperties": false
+    "name": "help_doc_search",
+    "description": "检索本系统的帮助文档（功能入口、操作步骤、业务规则）。用户问“怎么做、在哪里、是什么、有什么规则”等产品使用问题时调用；闲聊或要办理业务时不要调用。只根据返回的 hits 回答，并在末尾注明“来源：《doc》”；hits 为空时如实说明帮助文档里没有相关说明。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "query": {"type": ["string", "null"],  "description": "【必填】检索关键词，提炼用户问题中的名词，例如“请假 审批 流程”"},
+        "topK":  {"type": ["integer", "null"], "description": "【选填，默认 3】返回的文档片段数，1~5。用户要求“多给几条”时再调大，否则传 null"}
       },
-      "strict": true
-    }
+      "required": ["query", "topK"],
+      "additionalProperties": false
+    },
+    "strict": true
   },
   {
     "type": "function",
-    "function": {
-      "name": "leave_apply",
-      "description": "【写操作】为当前用户起草请假申请，用户确认后提交审批流。用户明确要请假时调用；只是询问请假规则、流程时不要调用，应查询帮助文档。",
-      "parameters": {
-        "type": "object",
-        "properties": {
-          "leaveType": {"type": ["string", "null"], "description": "【必填】请假类型代码",
-                        "enum": ["ANNUAL", "PERSONAL", "SICK", "...", null]},
-          "startTime": {"type": ["string", "null"], "description": "【必填】开始时间，格式 yyyy-MM-ddTHH:mm:ss；未说明时段或“全天”从 09:00:00 开始，“下午”从 13:00:00 开始"},
-          "endTime":   {"type": ["string", "null"], "description": "【必填】结束时间，格式 yyyy-MM-ddTHH:mm:ss；未说明时段或“全天”到 18:00:00 结束，“上午”到 12:00:00 结束"},
-          "reason":    {"type": ["string", "null"], "description": "【必填】请假事由，用户原话概括，不超过 500 字"}
-        },
-        "required": ["leaveType", "startTime", "endTime", "reason"],
-        "additionalProperties": false
+    "name": "leave_apply",
+    "description": "【写操作】为当前用户起草请假申请，用户确认后提交审批流。用户明确要请假时调用；只是询问请假规则、流程时不要调用，应查询帮助文档。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "leaveType": {"type": ["string", "null"], "description": "【必填】请假类型代码",
+                      "enum": ["ANNUAL", "PERSONAL", "SICK", "...", null]},
+        "startTime": {"type": ["string", "null"], "description": "【必填】开始时间，格式 yyyy-MM-ddTHH:mm:ss；未说明时段或“全天”从 09:00:00 开始，“下午”从 13:00:00 开始"},
+        "endTime":   {"type": ["string", "null"], "description": "【必填】结束时间，格式 yyyy-MM-ddTHH:mm:ss；未说明时段或“全天”到 18:00:00 结束，“上午”到 12:00:00 结束"},
+        "reason":    {"type": ["string", "null"], "description": "【必填】请假事由，用户原话概括，不超过 500 字"}
       },
-      "strict": true
-    }
+      "required": ["leaveType", "startTime", "endTime", "reason"],
+      "additionalProperties": false
+    },
+    "strict": true
   },
   {
     "type": "function",
-    "function": {
-      "name": "ask_user_choice",
-      "description": "当用户意图存在多个明确可能、需要用户拍板时调用，例如问题可能指向多个功能、日期有歧义。不要用它收集工具缺少的必填参数（系统会自动让用户补充），也不要用它追问选填参数。",
-      "parameters": {
-        "type": "object",
-        "properties": {
-          "question": {"type": ["string", "null"],  "description": "【必填】向用户提出的问题，一句话"},
-          "options":  {"type": ["array", "null"], "items": {"type": "string"}, "description": "【必填】2-6 个简短选项"},
-          "multiple": {"type": ["boolean", "null"], "description": "【选填】是否允许多选，默认单选"}
-        },
-        "required": ["question", "options", "multiple"],
-        "additionalProperties": false
+    "name": "ask_user_choice",
+    "description": "当用户意图存在多个明确可能、需要用户拍板时调用，例如问题可能指向多个功能、日期有歧义。不要用它收集工具缺少的必填参数（系统会自动让用户补充），也不要用它追问选填参数。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "question": {"type": ["string", "null"],  "description": "【必填】向用户提出的问题，一句话"},
+        "options":  {"type": ["array", "null"], "items": {"type": "string"}, "description": "【必填】2-6 个简短选项"},
+        "multiple": {"type": ["boolean", "null"], "description": "【选填】是否允许多选，默认单选"}
       },
-      "strict": true
-    }
+      "required": ["question", "options", "multiple"],
+      "additionalProperties": false
+    },
+    "strict": true
   }
 ]
 ```
@@ -516,9 +613,8 @@ Schema 生成规则（`ToolSpec.jsonSchema()`）：
 | --- | --- |
 | 缺参数检查（Loop 做） | `leaveType / startTime / endTime / reason` 任一缺失 → NEED_INPUT |
 | `prepare` | 校验类型代码、解析 ISO 时间、事由 ≤ 500 字；用 `LeavePeriodCalculator` 算天数（与请假页面同一套规则）；结束早于开始等错误转为 `IllegalArgumentException` 回填给模型 |
-| `Draft.fields` | 请假类型 / 开始时间 / 结束时间 / 请假天数 / 请假事由（给人看） |
-| `Draft.args` | `{"leaveType":"ANNUAL","startTime":"2026-07-09T09:00","endTime":"2026-07-09T18:00","days":"1.0","reason":"回老家"}` |
-| `commit` | 用 `Draft.args` 构造 `LeaveApplyRequest`，调用 `ILeaveRequestService.apply`，走真实的请假审批流 |
+| `prepare` 返回 | 请假类型 / 开始时间 / 结束时间 / 请假天数 / 请假事由（给人看） |
+| `commit` | 用同一份 `args` 重新解析校验（与 `prepare` 共用 `parse`），构造 `LeaveApplyRequest`，调用 `ILeaveRequestService.apply`，走真实的请假审批流；校验失败转为业务错误提示给用户 |
 
 ### 6.4 必填 / 选填参数（读写一致）
 
@@ -583,7 +679,6 @@ missing 非空 → return NEED_INPUT(PendingAction.needInput(spec, args, missing
   "title": "请假申请",
   "write": true,
   "args": {"leaveType": "ANNUAL"},
-  "commitArgs": {},
   "fields": [{"label": "请假类型", "value": "年假"}],
   "missing": [
     {"name": "startTime", "label": "开始时间", "options": []},
@@ -599,8 +694,7 @@ missing 非空 → return NEED_INPUT(PendingAction.needInput(spec, args, missing
 | --- | --- |
 | `id` | 每次生成新草稿都换新 id。确认/取消必须带上，旧卡片的 id 对不上会被拒绝 |
 | `write` | 是否写 Tool。读 Tool 只会出现 NEED_INPUT（补齐后直接执行，不需要确认） |
-| `args` | 本次 Tool 调用的参数（与参数 Schema 同形，含已补上的默认值）。下一轮放进运行上下文的 `pendingAction.args`，模型据此合并新信息后重新调用 |
-| `commitArgs` | 仅 NEED_CONFIRM 有值：`prepare` 返回的 `Draft.args`（已校验、已规范化，可包含 `days` 这类计算值），确认时原样交给 `commit`。和 `args` 分开，是为了不把 Schema 之外的字段喂回模型 |
+| `args` | 本次 Tool 调用的参数（与参数 Schema 同形，含已补上的默认值）。下一轮放进运行上下文的 `pendingAction.args`，模型据此合并新信息后重新调用；确认时**原样**交给 `commit` |
 | `fields` | 卡片展示字段 |
 | `missing` | 缺失的**必填**参数；`options` 非空时前端渲染成按钮（如请假类型），点击发送“请假类型：年假” |
 | `optional` | 还没填、也没有默认值的**选填**参数；只做提示，不影响确认 |
@@ -643,7 +737,7 @@ decide(conversationId, actionId, decision, reason):
     if !CAS清空(actionId):                                // 并发点击只有一个能通过
         throw "该操作已处理或已过期，请重新发起"
     if decision == CONFIRM:
-        reply = writeTool.commit(pending.commitArgs)      // 例："已提交请假申请，单号 QJ…，审批流程已启动…"
+        reply = writeTool.commit(pending.args)      // 例："已提交请假申请，单号 QJ…，审批流程已启动…"
         userText = "确认「请假申请」"
     else:
         userText = "取消「请假申请」：理由"
@@ -666,6 +760,36 @@ decide(conversationId, actionId, decision, reason):
 - 被调用时 Loop **不执行、直接暂停**（`NEED_CHOICE`），没有 tool 结果；参数不合法时才回填错误；
 - 用户的选择作为下一条 user 消息进入新一轮，而不是作为 tool 结果回填。
 
+**两轮是怎么接上的**
+
+```text
+第 1 轮  POST /chat {"message":"请假怎么算？"}
+  AgentLoop: 模型调用 ask_user_choice → UserChoice.from(args) 校验 → return NEED_CHOICE
+  （这次 tool_call 不回填结果、不入库：消息数组随本轮结束丢弃，下一轮不会出现“有 tool_call 没 tool 结果”的非法序列）
+  ConversationService.saveTurn:
+    ai_message(USER,      content="请假怎么算？")
+    ai_message(ASSISTANT, content="你想了解哪一项？", status=NEED_CHOICE,
+               card_json={"question":...,"options":[...],"multiple":false})
+  前端: AssistantChoiceCard 渲染按钮（只有最后一条助手消息、且没有请求在进行时可点）
+
+第 2 轮  用户点“请假天数怎么计算”
+  前端: sendText("请假天数怎么计算") —— 和手动输入完全一样，走同一个 POST /chat
+       多选时把勾选项用“、”连接，例如 "请假天数怎么计算、请假审批流程"
+  PromptBuilder 拼出的消息:
+    system    SYSTEM_PROMPT
+    user      请假怎么算？
+    assistant 你想了解哪一项？\n选项：1. 请假天数怎么计算；2. 请假审批流程（单选）
+    system    ## 运行上下文 {...}
+    user      请假天数怎么计算
+  AgentLoop: 模型结合上一句问题理解用户选择 → 调 help_doc_search → ANSWERED
+```
+
+设计要点：
+
+- **服务端不保存“等待选择”状态**。选择题不像草稿那样需要 `pendingAction`：它不触发写操作，答案就是普通文本，靠历史就能接上。用户不点按钮、直接打字（“第二个”或者换个话题）也能正常处理。
+- **按钮只在最后一条助手消息上可点**。旧的选择题卡片保留展示但禁用，避免点到过期问题。刷新页面后，前端从 `GET /conversations/{id}/messages` 的 `choice` 字段恢复卡片（见 9.5）。
+- **历史回放带选项**（见 4.3），所以“按序号回答”也可以。
+
 ## 8. 端到端示例与场景走查
 
 假设当前时间 2026-07-08 10:30（星期三），用户张三。
@@ -674,48 +798,55 @@ decide(conversationId, actionId, decision, reason):
 
 用户：`请假审批要走几步？`
 
-**第 1 次模型调用 — 请求**（OpenAI Chat Completions 格式，tools 见 6.1）：
+**第 1 次模型调用 — 请求**（`POST /v1/responses`，tools 见 6.1）：
 
 ```json
 {
-  "model": "gpt-6.2-sol",
-  "reasoning_effort": "low",
-  "max_completion_tokens": 4000,
-  "stream": true,
-  "messages": [
-    {"role": "system", "content": "你是 EasyNextAdmin 企业后台的智能助手…（SYSTEM_PROMPT 全文）"},
-    {"role": "system", "content": "## 运行上下文\n{\"now\":\"2026-07-08 10:30\",\"weekday\":\"星期三\",\"timezone\":\"Asia/Shanghai\",\"user\":\"张三\",\"pendingAction\":null}"},
+  "model": "gpt-6-luna",
+  "input": [
+    {"role": "developer", "content": "你是 EasyNextAdmin 企业后台的智能助手…（SYSTEM_PROMPT 全文）"},
+    {"role": "developer", "content": "## 运行上下文\n{\"now\":\"2026-07-08 10:30\",\"weekday\":\"星期三\",\"timezone\":\"Asia/Shanghai\",\"user\":\"张三\"}"},
     {"role": "user", "content": "请假审批要走几步？"}
   ],
-  "tools": [ "…help_doc_search / leave_apply / ask_user_choice，完整内容见 6.1，每个都带 strict: true…" ]
+  "tools": [ "…help_doc_search / leave_apply / ask_user_choice，完整内容见 6.1，每个都带 strict: true…" ],
+  "reasoning": {"effort": "none"},
+  "max_output_tokens": 4000,
+  "store": false,
+  "stream": true
 }
 ```
 
-- `gpt-6.2-sol` 是推理模型：用 `max_completion_tokens`（包含推理 token，所以给 4000），不传 `temperature`，`reasoning_effort=low` 让 Tool 选择足够快。
-- 第一轮没有历史，所以运行上下文紧跟 SYSTEM_PROMPT；有历史时它在历史之后、用户消息之前（见第 4 节）。
+- 默认 `gpt-6-luna` + `reasoning.effort=none`：关闭推理，直接输出，快且便宜；不传 `temperature`。开启推理（如 `low`）时请求还会多带 `include`，见 12.0。
+- 代码里的 system 消息转成 `developer` 角色（OpenAI 对新模型的建议）；第一轮没有历史，所以运行上下文紧跟 SYSTEM_PROMPT，有历史时它在历史之后、用户消息之前（见第 4 节）。
 
-**响应**（模型决定调用 Tool）：
-
-```json
-{"role": "assistant", "content": "",
- "tool_calls": [{"id": "call_1", "type": "function",
-   "function": {"name": "help_doc_search", "arguments": "{\"query\":\"请假 审批 流程\",\"topK\":null}"}}]}
-```
-
-**第 2 次模型调用 — 请求**在原 messages 末尾追加两条：
+**响应**（流式最后一个事件 `response.completed` 里的 `output`，模型决定调用 Tool）：
 
 ```json
-{"role": "assistant", "content": "", "tool_calls": [{"id": "call_1", "type": "function",
-  "function": {"name": "help_doc_search", "arguments": "{\"query\":\"请假 审批 流程\",\"topK\":null}"}}]},
-{"role": "tool", "tool_call_id": "call_1",
- "content": "{\"ok\":true,\"data\":{\"hits\":[{\"doc\":\"请假申请\",\"section\":\"审批流程\",\"content\":\"请假申请提交后进入审批流：\\n1. 填写申请；\\n2. 部门审批；\\n3. 请假超过 3 天时追加总经办复核；\\n4. 审批通过后行政备案。\"}]}}"}
+{"output": [
+  {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "help_doc_search",
+   "arguments": "{\"query\":\"请假 审批 流程\",\"topK\":null}"}
+]}
 ```
 
-**响应**（没有 tool_calls → Loop 结束）：
+**第 2 次模型调用 — 请求**在原 `input` 末尾追加：上一步的全部 `output` 条目（原样回传）+ Tool 结果：
 
 ```json
-{"role": "assistant", "content": "请假审批一般 3 步：提交申请 → 部门审批 → 行政备案；请假超过 3 天时，部门审批后还要总经办复核。\n\n来源：《请假申请》"}
+{"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "help_doc_search",
+ "arguments": "{\"query\":\"请假 审批 流程\",\"topK\":null}"},
+{"type": "function_call_output", "call_id": "call_1",
+ "output": "{\"ok\":true,\"data\":{\"hits\":[{\"doc\":\"请假申请\",\"section\":\"审批流程\",\"content\":\"请假申请提交后进入审批流：\\n1. 填写申请；\\n2. 部门审批；\\n3. 请假超过 3 天时追加总经办复核；\\n4. 审批通过后行政备案。\"}]}}"}
 ```
+
+> 开启推理时，`output` 里 `function_call` 前面还会有 `{"type":"reasoning","encrypted_content":"gAAAAB…"}`，第 2 次请求同样原样带上（见第 5 节“推理条目要回传”）。
+
+**响应**（没有 `function_call` → Loop 结束）：
+
+```json
+{"output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text",
+  "text": "提交申请后先由部门审批；请假超过 3 天时还要总经办复核；审批通过后行政备案。\n\n来源：《请假申请》"}]}]}
+```
+
+> 使用 `api: chat-completions` 时内容完全相同，只是格式换成 `messages` / `tool_calls` / `role: "tool"`，参数名为 `reasoning_effort`、`max_completion_tokens`。
 
 **SSE 返回给前端**：
 
@@ -730,25 +861,33 @@ event:progress
 data:{"event":"progress","text":"正在整理结果","response":null}
 
 event:delta
-data:{"event":"delta","text":"请假审批一般 3 步","response":null}
+data:{"event":"delta","text":"提交申请后先由部门审批","response":null}
 
 …（更多 delta）
 
 event:done
-data:{"event":"done","text":null,"response":{"conversationId":"1810000000000000001","status":"ANSWERED","reply":"请假审批一般 3 步：…来源：《请假申请》","action":null,"choice":null,"activeActionId":null}}
+data:{"event":"done","text":null,"response":{"conversationId":"1810000000000000001","status":"ANSWERED","reply":"提交申请后先由部门审批；…来源：《请假申请》","action":null,"choice":null,"activeActionId":null}}
 ```
 
 ### 8.2 写：补参数 → 确认（三轮）
 
 **第 1 轮** 用户：`帮我请个年假`
 
-模型响应：
+模型响应（以下示例只写关键字段）：
 
 ```json
-{"tool_calls": [{"id": "call_1", "function": {"name": "leave_apply", "arguments": "{\"leaveType\":\"ANNUAL\",\"startTime\":null,\"endTime\":null,\"reason\":null}"}}]}
+{"type": "function_call", "call_id": "call_1", "name": "leave_apply",
+ "arguments": "{\"leaveType\":\"ANNUAL\",\"startTime\":null,\"endTime\":null,\"reason\":null}"}
 ```
 
-Loop：去掉 null 后只剩 `leaveType`，缺 `startTime / endTime / reason` → 暂停。`done.response`：
+Loop：去掉 null 后只剩 `leaveType`，缺 `startTime / endTime / reason` → 生成卡片（NEED_INPUT），并像普通 Tool 一样回填结果：
+
+```json
+{"type": "function_call_output", "call_id": "call_1",
+ "output": "{\"ok\":true,\"data\":{\"status\":\"NEED_INPUT\",\"message\":\"卡片已弹给用户，尚未执行；卡片的提示语由系统固定展示，你不用再复述\"}}"}
+```
+
+本轮没有查过数据，**不再调模型**，直接返回卡片，`reply` 是系统固定提示（这条回填只在需要总结时被模型看到）。`done.response`：
 
 ```json
 {
@@ -785,11 +924,11 @@ Loop：去掉 null 后只剩 `leaveType`，缺 `startTime / endTime / reason` �
 模型合并旧参数与新信息，重新调用：
 
 ```json
-{"tool_calls": [{"id": "call_1", "function": {"name": "leave_apply",
-  "arguments": "{\"leaveType\":\"ANNUAL\",\"startTime\":\"2026-07-09T09:00:00\",\"endTime\":\"2026-07-09T18:00:00\",\"reason\":\"回老家\"}"}}]}
+{"type": "function_call", "call_id": "call_1", "name": "leave_apply",
+ "arguments": "{\"leaveType\":\"ANNUAL\",\"startTime\":\"2026-07-09T09:00:00\",\"endTime\":\"2026-07-09T18:00:00\",\"reason\":\"回老家\"}"}
 ```
 
-参数齐全 → `prepare()` 计算 1 天 → 暂停：
+参数齐全 → `prepare()` 计算 1 天 → 生成卡片（NEED_CONFIRM）→ 直接返回，`reply` 为固定提示：
 
 ```json
 {
@@ -799,7 +938,6 @@ Loop：去掉 null 后只剩 `leaveType`，缺 `startTime / endTime / reason` �
   "action": {
     "id": "b2…", "tool": "leave_apply", "title": "请假申请", "write": true,
     "args": {"leaveType": "ANNUAL", "startTime": "2026-07-09T09:00:00", "endTime": "2026-07-09T18:00:00", "reason": "回老家"},
-    "commitArgs": {"leaveType": "ANNUAL", "startTime": "2026-07-09T09:00", "endTime": "2026-07-09T18:00", "days": "1.0", "reason": "回老家"},
     "fields": [
       {"label": "请假类型", "value": "年假"},
       {"label": "开始时间", "value": "2026-07-09 09:00"},
@@ -859,7 +997,7 @@ POST /api/assistant/actions/decide
  "choice": {"question": "你想了解哪一项？", "options": ["请假天数怎么计算", "请假审批流程"], "multiple": false}}
 ```
 
-用户点“请假天数怎么计算” → 前端把这几个字作为下一条消息发送 → 进入 8.1 的检索流程。
+用户点“请假天数怎么计算” → 前端把这几个字作为下一条消息发送 → 进入 8.1 的检索流程。第 2 轮发给模型的消息数组、多选和手打“第二个”的情况见 7.5。
 
 ### 8.4 从 Controller 往下的调用链
 
@@ -892,235 +1030,107 @@ POST /api/assistant/actions/decide  {conversationId, actionId, decision, reason?
 AssistantController.decide → ActionDecisionService.decide（见 7.4，同步返回，不经过模型）
 ```
 
-### 8.5 场景走查
+### 8.5 场景走查（可执行）
 
-下面按用户实际会遇到的情况逐一走一遍。约定：当前 `2026-07-08 10:30`（星期三），用户张三；`ctx.pendingAction` 指运行上下文里的 `pendingAction`；只列出与该场景相关的字段；伪代码里 `leave_apply {...}` 等写法省略了值为 `null` 的参数（模型实际总会输出全部字段，见 6.1）。
+下面的场景都能跑出来看。`AssistantScenarioWalkthroughTest` 用真实的 Spring + H2、真实的帮助文档检索、请假天数计算和两个 Tool，只把模型换成按脚本回复（请假提交服务也是假的）。固定当前时间 `2026-07-08 10:30`（星期三，Asia/Shanghai），用户 admin。运行：
 
-#### 场景 1：新会话第一次提问（不需要工具）
+```bash
+mvn -pl easy-next-admin-server test -Dtest=AssistantScenarioWalkthroughTest
+# 输出：easy-next-admin-server/target/assistant-scenarios.md
+```
+
+输出文件记录每次模型调用看到的完整 messages、模型返回、接口返回和数据库变化，下面摘录要点。`SYS` 表示 SYSTEM_PROMPT，`CTX` 表示运行上下文；伪代码省略了值为 `null` 的参数（模型实际总会输出全部字段，见 6.1）。
+
+#### S1 简单 RAG（1 轮，2 次模型调用）
 
 ```text
-请求 {message:"你好", conversationId:null}
-1 openOrNew(null) → 内存新会话（标题取消息前 N 字），pending = null，历史 = []
-2 messages = [system 规则, system 运行上下文(pendingAction:null), user:"你好"]
-3 step1 模型直接回复文本 → ANSWERED
-4 saveTurn：插入会话 + USER/ASSISTANT 两条消息
+POST /chat "请假审批流程是怎样的？"
+  调用#1 [SYS, CTX, user] → tool_call help_doc_search {"query":"请假 审批 流程","topK":null}
+         Loop：topK 为 null → 补默认值 3 → 执行检索
+  调用#2 [SYS, CTX, user, assistant(tool_call), tool({"ok":true,"data":{"hits":[{doc,section,content}…]}})]
+         → "提交后依次经过：部门审批 → 超过 3 天追加总经办复核 → 行政备案。来源：《请假申请》"
+返回 ANSWERED；库：+USER +ASSISTANT(ANSWERED)，tool 中间消息不落库
 ```
 
-```json
-{"conversationId": "1810000000000000001", "status": "ANSWERED", "reply": "你好，我可以帮你查帮助文档或起草请假申请。",
- "action": null, "choice": null, "activeActionId": null}
-```
-
-前端拿到 `conversationId` 后，后续请求都带上它。
-
-#### 场景 2：接着问（带历史）
+#### S2 简单请假（1 轮 + 1 次确认，1 次模型调用）
 
 ```text
-请求 {message:"那病假呢？", conversationId:"1810…01"}
-1 requireOwned(id, 当前用户)                      // 不是自己的会话 → SSE error “会话不存在”
-2 messages = [system 规则, user:"请假审批要走几步？", assistant:"请假审批一般 3 步…", system 运行上下文, user:"那病假呢？"]
-3 模型结合历史理解“那病假呢”= 病假的审批流程 → 调 help_doc_search → 回答
+POST /chat "帮我请明天一天年假，回老家"
+  调用#1 → leave_apply {"leaveType":"ANNUAL","startTime":"2026-07-09T09:00:00","endTime":"2026-07-09T18:00:00","reason":"回老家"}
+         Loop：参数齐 → prepare() 算出 1 天 → 生成卡片；本轮没查数据 → 不再调模型
+返回 {"status":"NEED_CONFIRM","reply":"已生成「请假申请」草稿，请核对后点击“确认”，确认前不会提交。",
+      "action":{"id":"c53426…","fields":[请假类型=年假, 开始时间=2026-07-09 09:00, 结束时间=2026-07-09 18:00, 请假天数=1 天, 请假事由=回老家],"missing":[]}}
+库：pending_action_id=c53426…；+USER +ASSISTANT(NEED_CONFIRM, card_json=卡片)
+
+POST /actions/decide {"actionId":"c53426…","decision":"CONFIRM"}      // 不经过模型
+  CAS 清空草稿 → commit(args) → "已提交请假申请，单号 QJ202607080001…"
+库：pending_action_id=null；+USER"确认「请假申请」" +ASSISTANT(ANSWERED)
 ```
 
-```json
-[
-  {"role": "system", "content": "…SYSTEM_PROMPT…"},
-  {"role": "user", "content": "请假审批要走几步？"},
-  {"role": "assistant", "content": "请假审批一般 3 步：…来源：《请假申请》"},
-  {"role": "system", "content": "## 运行上下文\n{…,\"pendingAction\":null}"},
-  {"role": "user", "content": "那病假呢？"}
-]
-```
-
-历史只有文本，上一轮的 tool_calls 和检索结果不回放，所以模型会重新检索（见 4.3）。
-
-#### 场景 3：读 Tool 一次完成
-
-即 8.1：`help_doc_search` 参数齐全 → 执行 → 结果回填 → 第 2 次模型调用生成答案。`topK` 没传时由 `withDefaults` 补成 3。
-
-#### 场景 4：读 Tool 缺必填参数 → 补充 → 执行 → 卡片清掉
+#### S3 多轮对话（追问靠历史）
 
 ```text
-第 1 轮 "帮我查一下文档"
-    模型 tool_call help_doc_search {"query":null,"topK":null}   // 不知道查什么，按规则传 null
-    withDefaults → {topK:3}; missing = [query] → NEED_INPUT（读卡片，write=false）
-第 2 轮 "密码重置"
-    ctx.pendingAction = {tool:"help_doc_search", status:"NEED_INPUT", args:{topK:3}, missing:["query"]}
-    模型合并 → help_doc_search {query:"密码重置", topK:3} → 执行 → 回答 → ANSWERED
-    步骤 4：本轮无新卡片 + pending 是读卡片 + ANSWERED → 清掉 pending，activeActionId = null
+第 1 轮 "请假天数怎么算？"   → 检索 → "系统按半天计算：09:00 到 18:00 算 1 天，09:00 到 12:00 算 0.5 天…"
+第 2 轮 "提交以后还能撤回吗？" → messages = [SYS, user1, assistant1, CTX, user2] → 检索 → "可以。流程结束前…撤回流程"
+第 3 轮 "那只请一个上午算几天？" → 历史里已有规则，模型不调 Tool 直接答 "算 0.5 天"
 ```
 
-```json
-{"status": "NEED_INPUT", "reply": "「查询帮助文档」还需要补充：检索词。",
- "action": {"id": "r1…", "tool": "help_doc_search", "title": "查询帮助文档", "write": false,
-            "args": {"topK": 3}, "commitArgs": {}, "fields": [],
-            "missing": [{"name": "query", "label": "检索词", "options": []}], "optional": []},
- "activeActionId": "r1…"}
-```
+要点：历史只存 user / assistant 的最终文字，所以第 3 轮模型能接上“那”指什么；检索的中间结果不进历史。
 
-```json
-{"status": "ANSWERED", "reply": "重置密码：…来源：《账号与密码》", "action": null, "activeActionId": null}
-```
+#### S4 Human in the Loop 各种情况
 
-读卡片没有“确认”按钮，只有“取消”；若用户第 2 轮问了别的问题并得到回答，读卡片同样被清掉（读卡片只活一轮）。
+下表的出卡都像 S2 一样：本轮没查数据就直接返回卡片，`reply` 是固定提示（如“「请假申请」还需要补充：开始时间、结束时间、请假事由。”）；查过数据才多一次总结（S4e 的插问是普通读，不出卡）。
 
-#### 场景 5：写 Tool 参数一次给全 → 确认
+| 场景 | 过程 | 关键点 |
+| --- | --- | --- |
+| S4a 写 Tool 补参数 → 确认 | ① "我想请个假" → 全是 null → NEED_INPUT，缺 4 项；② 点按钮发 "请假类型：年假"，CTX 带 `pendingAction{args:{},missing:[4 项]}` → 模型重调 `leaveType:"ANNUAL"` → NEED_INPUT 缺 3 项；③ "明天和后天，回老家"，CTX 带 `args:{leaveType:"ANNUAL"}` → 模型合并后参数齐 → NEED_CONFIRM（2 天）；④ 点确认 → 提交 | 每次补充都是一次新的 Tool 调用，每次生成新卡片 id；合并靠 CTX 里的 `pendingAction.args` |
+| S4b 读 Tool 补参数 | ① "帮我查一下" → `query:null` → NEED_INPUT（读卡片，只能取消、不能确认，点确认返回“请先补充：检索词”）；② "审批进度" → 执行检索 → ANSWERED，读卡片清掉 | 必填缺失时读写一致；读卡片补齐后直接执行，不需要确认 |
+| S4c 修改草稿 | ① 起草明天；② "改成后天" → 带 `pendingAction.args` 重调 → 新草稿覆盖旧草稿；③ 点旧卡片确认 → “该操作已处理或已过期”；点新卡片 → 提交 | 修改 = 重新调用，新 id 让旧卡片自动失效 |
+| S4d 取消 | 起草病假（上午 0.5 天）→ `decide CANCEL reason="改约到周末了"` → "已取消「请假申请」，没有提交任何数据。" | 取消不经过模型；库里记 "取消「请假申请」：改约到周末了" |
+| S4e 插问 + 打字“确认” | ① 起草；② "提交以后在哪看进度？" → 检索回答，`activeActionId` 不变（写草稿保留）；③ 打字 "确认" → 模型看到 CTX `status:NEED_CONFIRM`，回复“请点击卡片上的确认按钮”，不提交；④ 点按钮才提交 | 写操作只能由按钮触发，模型无法代替用户确认 |
+| S4f 选择题 | ① "请假怎么算？" → `ask_user_choice{question,options:[天数计算, 审批流程]}` → NEED_CHOICE；② 用户打 "第二个" → 历史里有 “你想了解哪一项？\n选项：1. …；2. …”，模型据此检索审批流程 | 服务端不存选择状态，靠历史里回放的选项接上 |
+| S4g 过期 | 起草后 30 分钟才点确认 → “该操作已处理或已过期，请重新发起” | 过期后下一轮 CTX 里也没有 `pendingAction` |
+
+#### S5 复杂多需求（一次一张卡，不静默漏办）
 
 ```text
-"明天全天请年假，回老家"
-    模型 leave_apply {leaveType, startTime, endTime, reason} → 无缺失 → prepare() 校验 + 算天数 → NEED_CONFIRM
-用户点“确认提交” → decide(CONFIRM) → commit(commitArgs) → ANSWERED，activeActionId = null
+S5a "年假怎么算？顺便帮我请下周一到周三的年假，回老家"
+  调用#1 → 并行返回两个调用：
+           help_doc_search → 执行检索，回填结果（readData = true）
+           leave_apply {...7-13 ~ 7-15...} → prepare 3 天 → 生成卡片，回填“卡片已弹给用户，尚未执行”
+  本轮查到过数据 → 调用#2（不给 tools）总结 → "请假按半天计算：…下周一到周三共 3 天。来源：《请假申请》"
+  返回 NEED_CONFIRM，reply = 总结 + "\n\n已生成「请假申请」草稿，请核对后点击“确认”，确认前不会提交。"
+
+S5b "帮我请两段假：下周一年假回老家，下周五病假去复诊"
+  调用#1 → 并行返回 leave_apply(年假)、leave_apply(病假)
+           年假 → prepare → 生成卡片
+           病假 → 已有卡片，prepare 之前就跳过，记入 skipped
+  本轮没查数据 → 不再调模型
+  返回 NEED_CONFIRM，reply = "已生成「请假申请」草稿，请核对后点击“确认”，确认前不会提交。另有 1 项本轮未办理（请假申请），请先处理这张卡片，再告诉我继续。"
+  确认第 1 张 → 用户说 "好，继续办周五的病假" → 历史里有原话，模型起草病假 → 再确认
+  （模型也可能一次只调一个：先出年假卡；病假没被调用，系统不知道，靠用户原话留在历史里，确认后再说一声即可）
 ```
 
-报文同 8.2 第 2、3 步。卡片上的 `args` 与 Schema 同形（给下一轮模型看），`commitArgs` 是 `prepare` 规范化后的结果（多了 `days`，给 `commit` 用）。
+#### S6 边界与异常
 
-#### 场景 6：写 Tool 缺参数 → 点选 / 打字补充 → 确认
-
-```text
-第 1 轮 "我要请假"
-    leave_apply {} → missing = [leaveType(options 年假/事假/病假…), startTime, endTime, reason] → NEED_INPUT
-用户点卡片上的“年假” → 前端发送普通消息 "请假类型：年假"
-第 2 轮 ctx.pendingAction = {args:{}, missing:[leaveType,startTime,endTime,reason]}
-    leave_apply {leaveType:"ANNUAL"} → 仍缺 3 项 → NEED_INPUT（新 id，旧卡片失效）
-第 3 轮 "明天全天，回老家" → 参数齐全 → NEED_CONFIRM → 用户确认
-```
-
-```json
-{"status": "NEED_INPUT", "reply": "「请假申请」还需要补充：请假类型、开始时间、结束时间、请假事由。",
- "action": {"id": "w1…", "write": true, "args": {},
-   "missing": [
-     {"name": "leaveType", "label": "请假类型", "options": [{"value": "ANNUAL", "label": "年假"}, {"value": "PERSONAL", "label": "事假"}, "…"]},
-     {"name": "startTime", "label": "开始时间", "options": []},
-     {"name": "endTime", "label": "结束时间", "options": []},
-     {"name": "reason", "label": "请假事由", "options": []}]},
- "activeActionId": "w1…"}
-```
-
-补充信息永远走模型（模型负责理解“明天全天”），确认永远不走模型。
-
-#### 场景 7：修改草稿
-
-```text
-已有 NEED_CONFIRM 草稿 b2（明天）
-"改成后天"
-    ctx.pendingAction = {tool:"leave_apply", status:"NEED_CONFIRM", args:{…startTime:"2026-07-09T09:00:00"…}, missing:[]}
-    模型合并 → leave_apply {…startTime:"2026-07-10T09:00:00", endTime:"2026-07-10T18:00:00"…}
-    → 新草稿 b3 覆盖 b2，activeActionId = b3
-前端：b2 卡片按钮消失，只有 b3 能确认；直接调用 decide(b2) → “该操作已处理或已过期，请重新发起”
-```
-
-#### 场景 8：草稿未处理时插问别的问题
-
-```text
-已有 NEED_CONFIRM 草稿 b2
-"年假怎么计算？" → help_doc_search → ANSWERED，本轮没有新卡片
-步骤 4：pending 是写卡片 → 保留，activeActionId = b2
-```
-
-```json
-{"status": "ANSWERED", "reply": "年假按工作日计算…", "action": null, "activeActionId": "b2…"}
-```
-
-用户可以回到 b2 卡片继续确认。写草稿只在确认、取消、被新卡片覆盖或 30 分钟过期时失效。
-
-#### 场景 9：取消（可带理由）
-
-```http
-POST /api/assistant/actions/decide
-{"conversationId": "1810…01", "actionId": "b2…", "decision": "CANCEL", "reason": "时间再定"}
-```
-
-```json
-{"code": 0, "data": {"status": "ANSWERED", "reply": "已取消「请假申请」，没有提交任何数据。", "action": null, "activeActionId": null}}
-```
-
-会话里新增两条消息：`取消「请假申请」：时间再定` / `已取消「请假申请」，没有提交任何数据。`。取消读卡片时回复为 `已取消「查询帮助文档」。`。
-
-#### 场景 10：用户在对话框里打“确认”
-
-```text
-已有 NEED_CONFIRM 草稿 b2
-"确认" → 走普通对话，模型看到 ctx.pendingAction.status = NEED_CONFIRM
-SYSTEM_PROMPT：“确认和取消只能由用户点击卡片按钮完成…提示其点击卡片上的对应按钮”
-→ ANSWERED "请点击卡片上的“确认提交”按钮完成提交。"，草稿保留（activeActionId = b2）
-```
-
-这样设计是为了让“写入”只能来自用户明确的点击（带 actionId），不会因为模型误解一句话而提交。
-
-#### 场景 11：重复点击 / 点旧卡片 / 草稿过期
-
-| 情况 | 结果 |
-| --- | --- |
-| 双击“确认” | 第一次 CAS 成功并提交；第二次 `pending == null` 或 CAS 失败 → `该操作已处理或已过期，请重新发起` |
-| 点被覆盖的旧卡片 | `pending.id != actionId` → 同上 |
-| 超过 30 分钟 | `pendingAction()` 视过期为 null → 同上；下一轮运行上下文里 `pendingAction:null` |
-| 缺参数时调 CONFIRM | `请先补充：开始时间、…`（先校验再 CAS，草稿不会被误删） |
-
-#### 场景 12：选择题
-
-即 8.3：模型调用 `ask_user_choice` → `NEED_CHOICE`，不产生卡片、不改动 pending（已有写草稿仍保留）；用户点的选项文字作为下一条普通消息发送。只有最后一条助手消息的选择题可点。
-
-模型给出的选择题不合法（`question` 为空、`options` 少于 2 个或多于 6 个、去重去空后不足 2 个）时，不会展示一张点不了的卡片，而是回填 `{"ok":false,"error":"options 需要 2-6 个不重复的选项"}` 让模型改正（或改为直接文字回答）。
-
-#### 场景 13：选填参数
-
-```text
-"查一下请假相关的文档"
-    help_doc_search {query:"请假"}           // 模型没传 topK
-    withDefaults → {query:"请假", topK:3}     // 有默认值：代码补上，不追问
-```
-
-没有默认值的选填参数（如某写 Tool 的 `remark`）也不追问，只在卡片 `optional` 里列出作为提示；用户想填时直接说“备注写上…”，模型合并后重新调用生成新草稿。
-
-#### 场景 14：参数非法 → 模型自我修正
-
-```text
-leave_apply {…startTime:"2026-07-09T18:00:00", endTime:"2026-07-09T09:00:00"…}
-    prepare 抛 IllegalArgumentException → 回填 tool 结果，继续循环（不暂停）
-step2 模型看到错误 → 修正参数重新调用，或向用户说明
-```
-
-```json
-{"role": "tool", "tool_call_id": "call_1", "content": "{\"ok\":false,\"error\":\"结束时间必须晚于开始时间\"}"}
-```
-
-参数不是合法 JSON、调用了不存在的工具、读 Tool 执行抛异常，处理方式相同。最多 `maxSteps`（默认 5）步，最后一步不给 tools，强制模型总结。
-
-#### 场景 15：多个 tool_calls
-
-```text
-模型一次返回 [help_doc_search{…}, leave_apply{leaveType:"ANNUAL"}]
-    call_1 读 → 执行并回填
-    call_2 写缺参数 → NEED_INPUT → 立即返回；之后若还有 call 则丢弃
-```
-
-一个会话同一时刻只有一张待处理卡片，所以遇到第一个暂停就停。
-
-#### 场景 16：用户点“停止”
-
-```text
-前端 abort() → 连接断开
-服务端下一次推送（delta / 心跳）失败 → CancellationException
-→ AssistantAgent 不 catch、不 saveTurn；Controller 不发任何事件
-结果：本轮消息不落库；如果是新会话的第一轮，会话本身也不会创建；原有草稿不变
-```
-
-#### 场景 17：提交时业务失败
-
-```text
-decide(CONFIRM) → CAS 清空草稿 → commit() 抛异常（如流程服务报错）
-→ @Transactional 回滚：草稿恢复、两条消息不写入
-→ 前端收到错误提示，卡片仍可再次确认
-```
-
-#### 场景 18：模型服务异常
-
-```text
-llm.chat 抛异常 → AssistantAgent 转成 FAILED("模型服务暂时不可用，请稍后重试。")
-→ 正常 done 返回；用户消息和 status=FAILED 的助手消息都落库（界面能看到失败记录）
-→ 下轮拼历史时跳过 FAILED 的助手消息，避免错误提示污染上下文；用户原话保留，所以历史里会出现连续两条 user，模型能正常处理
-→ 原草稿不变（FAILED 不是 ANSWERED，读卡片也不会被清）
-```
+| 情况 | 过程与结果 | 覆盖测试 |
+| --- | --- | --- |
+| 新会话第一次提问 | `conversationId` 为空 → 只在内存新建会话，本轮成功后才插入会话和两条消息；前端拿到 `conversationId` 后续都带上 | Walkthrough S1 |
+| 访问他人会话 | `requireOwned` 失败 → SSE `error`“会话不存在” | 集成测试 |
+| 选填参数没传 | 有默认值（`topK`）由代码补上；没有默认值的只列在卡片 `optional` 里提示，不追问 | `AgentLoopTest` |
+| 参数非法 | `prepare` 抛 `IllegalArgumentException` → 回填 `{"ok":false,"error":"结束时间必须晚于开始时间"}`，继续循环让模型修正；非法 JSON、未知 Tool、读 Tool 异常同样处理 | `AgentLoopTest` |
+| 选择题不合法 | `options` 去重去空后不足 2 个或超过 6 个 → 回填错误让模型改正，不展示点不了的卡片 | `AgentLoopTest` |
+| 出卡后总结的模型调用失败 | 卡片照常返回，`reply` 只有固定提示；用户停止仍按停止处理 | `AgentLoopTest` |
+| 写在前、读在后的并行调用 | 读照常执行并进入总结；只有会再出一张卡的调用被跳过 | `AgentLoopTest.readAfterCardStillRunsButChoiceAfterCardDoesNot` |
+| 两个写并行 | 第二个在 `prepare()` 前跳过（参数非法也不会报错），固定提示“另有 1 项本轮未办理”，不再调模型 | `AgentLoopTest.secondWriteIsSkippedBeforePrepareAndNoticeIsFixed`、Walkthrough S5b |
+| 选择题与其他调用并行 | 选择题在卡片之前：直接返回 NEED_CHOICE，同批剩余调用不处理（读无副作用，作废即可），本轮 Tool 消息不落库；用户选完后模型按历史重新规划。选择题在卡片之后：跳过并记为未办理 | `AgentLoopTest.choiceBeforeOtherCallsReturnsImmediately` 等 |
+| 已有未确认草稿时又起草另一件 | 新卡片覆盖旧草稿（一会话一张卡）；旧卡片按钮再点会因 `id` 对不上提示“已处理或已过期” | Walkthrough S4c |
+| 步数用尽 | 最多 `maxSteps`（默认 5）步，最后一步不给 tools，强制模型总结 | `AgentLoopTest` |
+| 重复点击 / 点旧卡片 / 过期 | 第二次 CAS 失败、`id` 对不上或已过 30 分钟 → “该操作已处理或已过期，请重新发起” | 集成测试、Walkthrough S4c / S4g |
+| 缺参数时调 CONFIRM | “请先补充：开始时间、…”（先校验再 CAS，草稿不会被误删） | Walkthrough S4b |
+| 提交时业务失败 | `commit` 抛异常（含再校验失败）→ 事务回滚：草稿恢复、消息不写入；前端提示错误，卡片可再次确认 | — |
+| 用户点“停止” | 前端 `abort()` → 下次推送失败抛 `CancellationException` → 不落库、不发事件；新会话连会话本身也不创建 | `AgentLoopTest` |
+| 模型服务异常 | 转成 `FAILED("模型服务暂时不可用，请稍后重试。")`，用户消息和 FAILED 回复都落库；下轮拼历史时跳过 FAILED 回复；原草稿不变 | — |
 
 ## 9. 前后端协议
 
@@ -1217,8 +1227,7 @@ data:{"event":"done","text":null,"response":{"conversationId":"18100000000000000
 | `title` | string | Tool 标题，如“请假申请”，用于卡片标题和提示语 |
 | `write` | boolean | 是否写 Tool。读 Tool 的卡片只会处于“待补参”，不能确认 |
 | `args` | object | 本次调用参数（已去 null、已补默认值），与参数 Schema 同形。下一轮作为 `pendingAction.args` 给模型看，模型在它基础上合并用户补充 |
-| `commitArgs` | object | 仅待确认时有值：`prepare` 返回的 `Draft.args`（规范化后，如多了 `days`）。确认时**原样**交给 `commit`，不经过模型，前端无需关心 |
-| `fields` | `[{label, value}]` | 给人看的字段：待补参时是已拿到的参数；待确认时是 `Draft.fields`（含计算出的请假天数） |
+| `fields` | `[{label, value}]` | 给人看的字段：待补参时是已拿到的参数；待确认时是 `prepare` 返回的字段（含计算出的请假天数） |
 | `missing` | `[Input]` | 还缺的必填参数；非空 = `NEED_INPUT` |
 | `optional` | `[Input]` | 还没填的选填参数，只做提示，不阻断 |
 | `expiresAt` | string | 过期时间（生成后 30 分钟）。过期后视为没有草稿，确认会被拒绝 |
@@ -1249,7 +1258,7 @@ action = 会话当前草稿（过期视为 null）
 action == null 或 action.id != actionId           → 409001 该操作已处理或已过期，请重新发起
 CONFIRM 且 !action.confirmable()（读卡片 / 缺参） → 400100 请先补充：开始时间、结束时间
 CAS 清草稿：UPDATE … WHERE id=? AND pending_action_id=actionId，影响 0 行 → 409001（并发重复点击）
-CONFIRM → reply = WriteTool.commit(action.commitArgs)   // 只有这里真正写业务数据
+CONFIRM → reply = WriteTool.commit(action.args)   // 只有这里真正写业务数据
 CANCEL  → reply = "已取消「请假申请」，没有提交任何数据。"（读卡片：“已取消「…」。”）
 保存两条消息：USER "确认「请假申请」" / "取消「请假申请」：原因"，ASSISTANT reply(status=ANSWERED)
 ```
@@ -1364,7 +1373,7 @@ CREATE TABLE `ai_conversation` (
 | `user_id` | 插入时 | 归属校验 `requireOwned`、列表查询 | 当前登录用户 |
 | `title` | 插入时 | 会话列表 | 首条消息去首尾空白、连续空白压成一个空格后截取前 30 字；之后不再修改 |
 | `pending_action_id` | 本轮产生新卡片时覆盖；确认 / 取消 / 读卡片已回答时置 null | `decide` 的 CAS 条件 | 当前待处理卡片 id。单独成列，是为了做原子比较：`UPDATE … SET pending_action_id=NULL WHERE id=? AND pending_action_id=?`，并发点两次确认只有一次影响 1 行 |
-| `pending_action_json` | 与 `pending_action_id` 同时写 / 清 | 每轮开始读出放进运行上下文；`decide` 读 `commitArgs` 执行 | `PendingAction` 完整 JSON（字段见 9.2）。确认时执行的就是这里保存的参数，不再经过模型 |
+| `pending_action_json` | 与 `pending_action_id` 同时写 / 清 | 每轮开始读出放进运行上下文；`decide` 读 `args` 执行 | `PendingAction` 完整 JSON（字段见 9.2）。确认时执行的就是这里保存的参数，不再经过模型 |
 | `last_message_at` | 每轮结束、每次确认 / 取消 | 列表排序 | 最后一条消息时间 |
 | `created_at` | 插入时 | — | 创建时间 |
 
@@ -1436,7 +1445,7 @@ CREATE TABLE `ai_message` (
 | 新会话延后插入 | 停止、失败的首轮不留空会话 |
 | 业务数据不进这两张表 | 请假单由 `ILeaveRequestService.apply` 写入请假表并走审批流，助手只是另一个“入口” |
 
-> 修改了 `PendingAction` 结构（例如本版新增 `write` / `commitArgs`）后，旧库里的 `pending_action_json` 可能无法反序列化。按仓库约定只维护 V1 脚本，本地执行 `docker compose down -v` 重建即可。
+> 修改了 `PendingAction` 结构（例如增删字段）后，旧库里的 `pending_action_json` 可能无法反序列化。按仓库约定只维护 V1 脚本，本地执行 `docker compose down -v` 重建即可。
 
 ### 10.4 菜单与权限种子（sys_menu）
 
@@ -1502,20 +1511,23 @@ public class NoticeSendTool implements WriteTool {
     public ToolSpec spec() { return SPEC; }
 
     @Override
-    public Draft prepare(Map<String, Object> args, AgentContext ctx) {
-        String title = String.valueOf(args.get("title"));
-        if (title.length() > 50) throw new IllegalArgumentException("title 不能超过 50 字");   // 回填给模型
-        Map<String, Object> normalized = Map.of("title", title, "level", args.get("level"),
-                "content", args.getOrDefault("content", ""));
-        return new Draft(List.of(new Field("标题", title),
-                                 new Field("级别", SPEC.params().get(1).display(args.get("level")))),
-                         normalized);
+    public List<Field> prepare(Map<String, Object> args, AgentContext ctx) {
+        String title = check(args);
+        return List.of(new Field("标题", title),
+                       new Field("级别", SPEC.params().get(1).display(args.get("level"))));
     }
 
     @Override
     public String commit(Map<String, Object> args, AgentContext ctx) {
-        Long id = noticeService.send(...);        // 只在这里写库
+        String title = check(args);               // 同一份参数再校验一次
+        Long id = noticeService.send(title, ...); // 只在这里写库
         return "通知已发送，编号 " + id;
+    }
+
+    private static String check(Map<String, Object> args) {
+        String title = String.valueOf(args.get("title"));
+        if (title.length() > 50) throw new IllegalArgumentException("title 不能超过 50 字");   // prepare 时回填给模型
+        return title;
     }
 }
 ```
@@ -1526,7 +1538,7 @@ public class NoticeSendTool implements WriteTool {
 | --- | --- |
 | `prepare` 不写库、不调外部系统 | 用户可能取消 |
 | 不合法参数抛 `IllegalArgumentException`，信息写清楚“哪个参数、应该是什么” | 信息会回填给模型让它修正 |
-| `Draft.args` 存**规范化后**的参数（代码、ISO 时间、计算结果） | `commit` 直接使用，不再经过模型 |
+| `prepare` / `commit` 共用一个校验方法 | `commit` 拿到的是草稿里同一份 `args`，再校验一次更安全，代码也只写一遍 |
 | `commit` 里调用现有业务 Service | 复用业务校验、审计、审批流 |
 | 有固定候选值的参数用 `withOptions` | 模型拿到 `enum`，用户在补参卡片上可直接点选 |
 
@@ -1538,44 +1550,111 @@ public class NoticeSendTool implements WriteTool {
 
 ## 12. 配置
 
-`application.yaml` → `easy.assistant`，对应 `AssistantProperties`。默认面向 **OpenAI 官方接口 + 推理模型 `gpt-6.2-sol`**，只需配置 API Key 即可使用。
+`application.yaml` → `easy.assistant`，对应 `AssistantProperties`。所有配置都能用环境变量覆盖，**最少只需配置 `EASY_ASSISTANT_MODEL_API_KEY`**。
+
+### 12.0 推理开关：默认关闭
+
+**推理**（reasoning）指模型回答前先在内部“想一想”，生成一段用户看不到的思考过程（推理 token），再输出答案或 Tool 调用。
+
+**本项目默认关闭推理。** 助手的活是“选 Tool + 填参数 + 总结文档”，不需要深度思考；关掉后首字更快、更便宜。默认模型 `gpt-6-luna` 是 OpenAI 最高效的模型，`reasoning.effort=none` 就是关闭推理。
+
+| 对比 | 关闭推理（默认） | 开启推理 |
+| --- | --- | --- |
+| 擅长 | 选 Tool、填参数、按文档回答 | 多需求拆解、复杂相对时间（“下下周二到周五上午”）、参数推断更稳 |
+| 速度 / 成本 | 快、便宜 | 慢一些、贵一些（推理 token 也计费） |
+| 首字等待 | 很快 | 先思考再输出，`timeout` 不要太小 |
+| 输出上限 | 回复很短，4000 足够 | `max-completion-tokens` 包含推理 token，不够就调大 |
+
+`reasoning-effort` 有三种写法：
+
+| 值 | 含义 | 请求里发什么 | 适用 |
+| --- | --- | --- | --- |
+| `none`（默认） | 关闭推理 | `reasoning.effort=none`（Chat Completions 为 `reasoning_effort=none`） | OpenAI 新模型（`gpt-6-luna`、`gpt-6.1-terra` 等） |
+| `low` / `medium` / `high` | 开启推理，值越大想得越多 | 同上，Responses 再带 `include:["reasoning.encrypted_content"]`，同一轮内回传推理条目（见第 5 节） | 意图复杂、要更稳时 |
+| 空 | 不发任何推理参数 | 无 | 不认识推理参数的模型：老模型、国产模型、自建 vLLM |
+
+注意：
+
+- 不是所有模型都能关推理。比如 `gpt-6.2-sol` 会拒绝 `none`，只能用 `low` 及以上；以厂商文档为准。
+- OpenAI 新模型不要发 `temperature`（保持为空）；`reasoning-effort` 置空的普通模型建议 `temperature=0`，Tool 调用更稳定。
+- `gpt-6-luna` 在 Chat Completions 下只有 `none` 才支持 Function Calling；开启推理请用默认的 Responses API。
+
+### 12.0.1 完整配置示例
+
+按场景选一组，写到环境变量或 `application-local.yaml`：
+
+```bash
+# ① 默认：OpenAI gpt-6-luna，关闭推理。只配 Key
+EASY_ASSISTANT_MODEL_API_KEY=sk-...
+
+# ② 开启推理：意图复杂、想要更稳时
+EASY_ASSISTANT_MODEL_API_KEY=sk-...
+EASY_ASSISTANT_MODEL_MODEL=gpt-6.2-sol          # 或继续用 gpt-6-luna
+EASY_ASSISTANT_MODEL_REASONING_EFFORT=low
+EASY_ASSISTANT_MODEL_TIMEOUT=90s
+
+# ③ 兼容网关 / 国产模型 / 自建 vLLM（多数只支持 Chat Completions、不支持 strict）
+EASY_ASSISTANT_MODEL_API=chat-completions
+EASY_ASSISTANT_MODEL_BASE_URL=http://vllm.internal:8000/v1
+EASY_ASSISTANT_MODEL_API_KEY=<网关 Key，没有可随便填>
+EASY_ASSISTANT_MODEL_MODEL=<模型名>
+EASY_ASSISTANT_MODEL_REASONING_EFFORT=
+EASY_ASSISTANT_MODEL_TEMPERATURE=0
+EASY_ASSISTANT_STRICT_TOOLS=false
+```
+
+对应的 `application.yaml` 写法（即默认值 ①）：
+
+```yaml
+easy:
+  assistant:
+    model:
+      api: responses                 # responses | chat-completions
+      base-url: https://api.openai.com/v1
+      api-key: ${EASY_ASSISTANT_MODEL_API_KEY}
+      model: gpt-6-luna
+      reasoning-effort: none         # none 关闭推理 | low/medium/high 开启 | 留空不发
+      temperature:                   # OpenAI 新模型留空
+      max-completion-tokens: 4000
+      timeout: 60s
+      strict-tools: true
+      streaming-enabled: true
+      max-steps: 5
+```
+
+常见报错对照：
+
+| 现象 | 原因 | 改法 |
+| --- | --- | --- |
+| `Unsupported parameter: 'temperature'` | OpenAI 新模型不支持温度 | `temperature` 置空 |
+| `Unsupported parameter: 'reasoning_effort'` / `reasoning.effort` | 模型不认识推理参数 | `reasoning-effort` 置空 |
+| `reasoning effort none is not supported` 之类 | 该模型不能关推理（如 `gpt-6.2-sol`） | 改成 `low`，或换 `gpt-6-luna` |
+| 404 或 “not found” | 网关没有 `/responses` | `api=chat-completions` |
+| 报 `strict` / schema 相关错误 | 网关不支持 strict | `strict-tools=false` |
+| 回复被截断、`response.incomplete` | 推理 token 占满了输出上限 | 调大 `max-completion-tokens` 或把 `reasoning-effort` 调低 |
+| 一直没有逐字输出 | 网关不支持 stream | `streaming-enabled=false`（仍有 progress / done 事件） |
 
 ### 12.1 模型 `easy.assistant.model.*`
 
 | 配置 | 环境变量 | 默认 | 说明 |
 | --- | --- | --- | --- |
 | `base-url` | `EASY_ASSISTANT_MODEL_BASE_URL` | `https://api.openai.com/v1` | OpenAI 或兼容网关地址 |
-| `completions-path` | `EASY_ASSISTANT_MODEL_COMPLETIONS_PATH` | `/chat/completions` | 网关路径不同时修改 |
+| `api` | `EASY_ASSISTANT_MODEL_API` | `responses` | 调用哪种接口：`responses`（OpenAI Responses API，GPT-6.2 等新模型的 Tool 调用必须用它）或 `chat-completions`（兼容网关、本地模型），见第 5 节 |
+| `responses-path` | `EASY_ASSISTANT_MODEL_RESPONSES_PATH` | `/responses` | 仅 `api=responses` 时使用 |
+| `completions-path` | `EASY_ASSISTANT_MODEL_COMPLETIONS_PATH` | `/chat/completions` | 仅 `api=chat-completions` 时使用 |
 | `api-key` | `EASY_ASSISTANT_MODEL_API_KEY` | 空 | 必须配置；不要写进代码仓库 |
-| `model` | `EASY_ASSISTANT_MODEL_MODEL` | `gpt-6.2-sol` | 需支持 Function Calling |
-| `timeout` | `EASY_ASSISTANT_MODEL_TIMEOUT` | `60s` | 连接超时；非流式时也是读超时；流式时是两个分片之间的最长等待（推理模型首个分片较慢，不要设得太小） |
-| `reasoning-effort` | `EASY_ASSISTANT_MODEL_REASONING_EFFORT` | `low` | 推理强度 `low/medium/high`，作为 `reasoning_effort` 发送；**为空则不发送**（非推理模型必须置空） |
-| `temperature` | `EASY_ASSISTANT_MODEL_TEMPERATURE` | 空 | 为空则不发送。推理模型只支持默认温度，保持为空；非推理模型建议设 `0` |
-| `max-completion-tokens` | `EASY_ASSISTANT_MODEL_MAX_COMPLETION_TOKENS` | `4000` | 作为 `max_completion_tokens` 发送，**包含推理 token**，给太小会导致还没输出就被截断 |
+| `model` | `EASY_ASSISTANT_MODEL_MODEL` | `gpt-6-luna` | 需支持 Function Calling |
+| `timeout` | `EASY_ASSISTANT_MODEL_TIMEOUT` | `60s` | 连接超时；非流式时也是读超时；流式时是两个分片之间的最长等待（开启推理时首个分片较慢，不要设得太小） |
+| `reasoning-effort` | `EASY_ASSISTANT_MODEL_REASONING_EFFORT` | `none` | **推理开关**：`none` 关闭推理；`low/medium/high` 开启；为空不发推理参数（见 12.0） |
+| `temperature` | `EASY_ASSISTANT_MODEL_TEMPERATURE` | 空 | 为空则不发送。OpenAI 新模型保持为空；`reasoning-effort` 置空的普通模型建议设 `0` |
+| `max-completion-tokens` | `EASY_ASSISTANT_MODEL_MAX_COMPLETION_TOKENS` | `4000` | Responses 发 `max_output_tokens`，Chat Completions 发 `max_completion_tokens`；**包含推理 token**，给太小会导致还没输出就被截断 |
 | `strict-tools` | `EASY_ASSISTANT_STRICT_TOOLS` | `true` | Tool 带 `"strict": true`（见 6.1）。网关不支持时设为 `false` |
 | `streaming-enabled` | `EASY_ASSISTANT_STREAMING_ENABLED` | `true` | 逐字流式输出；模型服务不支持 stream 时关闭（仍有 progress / done 事件） |
 | `max-steps` | `EASY_ASSISTANT_MAX_STEPS` | `5` | 一轮最多调用模型次数（Agent Loop 上限） |
 
 旧变量 `AI_ASSISTANT_BASE_URL / AI_ASSISTANT_API_KEY / AI_ASSISTANT_MODEL / AI_ASSISTANT_COMPLETIONS_PATH / AI_ASSISTANT_TURN_TIMEOUT` 仍作为兜底兼容。
 
-常见组合：
-
-```bash
-# OpenAI 推理模型（默认）
-EASY_ASSISTANT_MODEL_API_KEY=sk-...
-
-# OpenAI 非推理模型
-EASY_ASSISTANT_MODEL_MODEL=<非推理模型名>
-EASY_ASSISTANT_MODEL_REASONING_EFFORT=
-EASY_ASSISTANT_MODEL_TEMPERATURE=0
-
-# 不支持 strict 的兼容网关（如自建 vLLM）
-EASY_ASSISTANT_MODEL_BASE_URL=http://vllm.internal:8000/v1
-EASY_ASSISTANT_MODEL_MODEL=<模型名>
-EASY_ASSISTANT_MODEL_REASONING_EFFORT=
-EASY_ASSISTANT_MODEL_TEMPERATURE=0
-EASY_ASSISTANT_STRICT_TOOLS=false
-```
+完整的配置组合见 12.0.1。
 
 ### 12.2 运行时 `easy.assistant.runtime.*`
 
@@ -1601,8 +1680,11 @@ EASY_ASSISTANT_STRICT_TOOLS=false
 | 选择 | 原因 | 需要时怎么扩展 |
 | --- | --- | --- |
 | 关键词 + 二元组打分，不用向量库 | 零依赖、可解释，几十篇文档足够 | 替换 `HelpDocIndex.search`：接 Embedding + 向量库，`HelpDocSearchTool` 不用改 |
-| 历史只存文本，不存 Tool 中间过程 | 上下文短、无陈旧数据 | 需要时在 `ai_message` 增加 tool 记录并在 `PromptBuilder` 回放 |
-| 每会话一个草稿 | 交互简单，用户不会面对多张卡片 | 改为草稿列表，`decide` 按 `actionId` 查找 |
+| 历史只存文本（选择题附带选项），不存 Tool 中间过程 | 上下文短、无陈旧数据 | 需要时在 `ai_message` 增加 tool 记录并在 `PromptBuilder` 回放 |
+| 每会话一个草稿 | 交互简单，用户不会面对多张卡片；并行的多件写操作按顺序办，回复里说明“还有什么待办” | 改为草稿列表，`decide` 按 `actionId` 查找 |
+| 自己写两个 HTTP 客户端，不用模型 SDK | 协议一眼可见、好调试；两种接口差异只在请求体和流式解析，各一百多行 | 需要更多模型厂商时可换 Spring AI / LangChain4j，只需重新实现 `LlmClient` |
+| 出卡时状态由后端固定提示，只在本轮查过数据时再调一次模型总结 | 单个动作不多等一次模型；“确认前不会提交”“另有 xx 未办理”稳定可靠，模型改不掉；组合请求的读结果也不丢 | 想让卡片说明更口语化，可去掉 `readData` 判断让每次出卡都总结（固定提示仍保留） |
+| Responses API 用 `store:false` 无状态调用，同一轮内原样回传 output（含加密推理） | 每次发完整消息，好对照、不依赖 OpenAI 端存储；回传推理是官方对推理模型 + Tool 的要求 | 想少传数据可改用 `previous_response_id`（需 `store:true`） |
 | 不加分布式锁 | 前端流式进行中禁止再次发送；确认用 CAS，保证不重复执行 | 同一会话多端并发写时，可在 `AssistantAgent.chat` 外加会话级锁 |
 | 停止的轮次不保存 | 简单，状态不会半截 | 需要审计时在 `CancellationException` 分支保存一条“已停止” |
 | 不做 Token 配额、监控 | 聚焦核心流程 | 在 `LlmClient` 外包一层装饰器统计 Token / 耗时 |
@@ -1612,13 +1694,16 @@ EASY_ASSISTANT_STRICT_TOOLS=false
 
 | 测试 | 覆盖 |
 | --- | --- |
-| `agent/AgentLoopTest` | 直接回答、读 Tool 循环、读 / 写 Tool 缺必填 NEED_INPUT、选填默认值与不阻断、NEED_CONFIRM、prepare 报错回填、未知 Tool / 非法 JSON、选择题及非法选项回填、步数上限、停止 |
-| `agent/PromptBuilderTest` | 消息数组结构、上下文 JSON、System Prompt 不含具体 Tool |
+| `agent/AgentLoopTest` | 直接回答、读 Tool 循环、读 / 写 Tool 缺必填 NEED_INPUT、选填默认值与不阻断、NEED_CONFIRM、prepare 报错回填、未知 Tool / 非法 JSON、选择题及非法选项回填、单个出卡不再调模型、只返回固定提示、查过数据后出卡才不带 Tool 总结（总结 + 固定提示）、第二个写在 prepare 前跳过并固定提示未办理、卡片之后的读照常执行而选择题跳过、选择题在前时直接返回、步数上限、停止 |
+| `agent/OpenAiChatCompletionsLlmClientTest` | Chat Completions 请求映射与参数名、流式 tool_call 片段按 `index` 归并、同一片多个调用、非流式解析、错误分片 |
+| `agent/OpenAiResponsesLlmClientTest` | Responses 请求映射（system→developer、function_call / function_call_output、tools 扁平格式、`store=false`）、解析文本与 Tool 调用、原样回传 output（含加密推理）与 `include`、流式事件聚合与失败事件 |
+| `conversation/AssistantScenarioWalkthroughTest` | 真实 Spring + H2 + 真实 Tool、脚本化模型，跑完 8.5 的全部场景并输出 `target/assistant-scenarios.md` |
+| `agent/PromptBuilderTest` | 消息数组结构、上下文 JSON、System Prompt 不含具体 Tool、选择题回放带选项 |
 | `tool/ToolSpecTest` | strict Schema（全部 required、可为 null、`additionalProperties=false`、enum 含 null、描述前缀【必填】/【选填，默认 X】）、必填缺失与选填未填的区分 |
 | `tool/ToolRegistryTest` | 写 Tool 描述自动加“【写操作】”前缀 |
 | `tool/HelpDocSearchToolTest` | 切分、分词、召回排序 |
 | `tool/LeaveApplyToolTest` | 参数校验、天数计算、commit 参数 |
-| `conversation/AssistantHumanInTheLoopIntegrationTest` | 真实 Spring + H2：补参数 → 确认 → 提交一次；`args` / `commitArgs` 分离；插问时草稿保留（`activeActionId`）；旧卡片 / 重复确认被拒；取消不写入；读卡片不可确认、补参后执行并清卡片；会话隔离 |
+| `conversation/AssistantHumanInTheLoopIntegrationTest` | 真实 Spring + H2：补参数 → 确认 → 提交一次；确认卡片字段（含计算天数）；插问时草稿保留（`activeActionId`）；旧卡片 / 重复确认被拒；取消不写入；读卡片不可确认、补参后执行并清卡片；会话隔离 |
 
 运行：
 
@@ -1630,5 +1715,5 @@ cd easy-next-admin-web && npx vitest run src/features/assistant src/views/assist
 调试技巧：
 
 - 在 `AgentLoop.run` 的 `llm.chat(...)` 处打断点，`messages` 就是本次发给模型的完整上下文。
-- 把 `org.springframework.ai` 日志级别调到 DEBUG 可以看到原始请求/响应。
+- 在 `OpenAiHttpLlmClient.chat` 打断点，`body` 就是发给模型的完整请求体；流式时在子类 `aggregate` 里能看到每个原始分片。
 - 没有 API Key 时，模型调用会失败，对话返回 `FAILED`“模型服务暂时不可用，请稍后重试。”

@@ -1,5 +1,6 @@
 package com.laker.admin.module.assistant.agent;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.laker.admin.module.assistant.tool.ToolSpec;
 import org.springframework.ai.chat.messages.Message;
 
@@ -8,7 +9,7 @@ import java.util.function.Consumer;
 
 /**
  * 大模型端口：发消息数组 + 可用 Tool，拿回文本或 tool_calls。
- * 默认实现是 {@link SpringAiLlmClient}（OpenAI 兼容协议）；测试里用假实现即可驱动整个 Agent Loop。
+ * 两个实现：{@link OpenAiResponsesLlmClient}（默认）和 {@link OpenAiChatCompletionsLlmClient}；测试里用假实现即可驱动整个 Agent Loop。
  */
 public interface LlmClient {
 
@@ -18,11 +19,20 @@ public interface LlmClient {
      */
     Reply chat(List<Message> messages, List<ToolSpec> tools, Consumer<String> onDelta);
 
-    /** 模型的一次回复：要么有 text（直接回答），要么有 toolCalls（要求调用 Tool），也可能都有。 */
-    record Reply(String text, List<ToolCall> toolCalls) {
+    /**
+     * 模型的一次回复：要么有 text（直接回答），要么有 toolCalls（要求调用 Tool），也可能都有。
+     *
+     * @param rawOutput Responses API 的原始 output 条目（含加密推理），下一次请求原样回传；Chat Completions 为空
+     */
+    record Reply(String text, List<ToolCall> toolCalls, List<JsonNode> rawOutput) {
         public Reply {
             text = text == null ? "" : text;
             toolCalls = toolCalls == null ? List.of() : List.copyOf(toolCalls);
+            rawOutput = rawOutput == null ? List.of() : List.copyOf(rawOutput);
+        }
+
+        public Reply(String text, List<ToolCall> toolCalls) {
+            this(text, toolCalls, List.of());
         }
 
         public static Reply text(String text) {

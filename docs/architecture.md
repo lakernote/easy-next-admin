@@ -49,7 +49,7 @@ flowchart LR
 完整设计、真实 Prompt、上下文与报文示例见 [智能助手](assistant.md)，这里只列实现要点。
 
 - 分层：`controller`（HTTP + SSE）→ `agent`（`AssistantAgent` 一轮编排、`PromptBuilder` 上下文组装、`AgentLoop` Function Call 循环、`LlmClient` 模型）→ `tool`（`ReadTool` / `WriteTool`）；`hitl` 负责补参数、确认、取消、选择；`conversation` 负责会话、消息和待处理草稿。
-- Spring AI 1.1.x 只做 OpenAI 兼容协议适配，关闭自动 Tool 执行，循环、暂停和写操作确认都由项目代码控制。
+- 模型接口默认用 OpenAI Responses API，可切换为 Chat Completions；两者都是项目内的轻量 HTTP 客户端（不依赖模型 SDK），Spring AI 只提供消息类型。循环、暂停和写操作确认都由项目代码控制。
 - 上下文：固定 System Prompt + 可信运行上下文 JSON（时间、用户、待处理草稿）+ 最近 12 条文本历史 + 本轮消息。
 - 写操作分两步：`prepare` 只生成草稿；用户点击确认后 `ActionDecisionService` 按 `actionId` CAS 清空草稿并调用 `commit`，不经过模型。
 - 状态只有 `ai_conversation`（含当前草稿）和 `ai_message` 两张表；停止生成的轮次不落库。

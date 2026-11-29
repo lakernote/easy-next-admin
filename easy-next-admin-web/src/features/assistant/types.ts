@@ -34,7 +34,6 @@ export interface PendingAction {
   /** 本次 Tool 调用参数（与参数 Schema 同形） */
   args: Record<string, unknown>
   /** 仅 NEED_CONFIRM：确认后交给 commit 的参数 */
-  commitArgs: Record<string, unknown>
   fields: Array<{ label: string; value: string }>
   missing: ActionInput[]
   optional: ActionInput[]

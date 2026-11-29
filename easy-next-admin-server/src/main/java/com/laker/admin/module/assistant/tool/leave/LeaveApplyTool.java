@@ -15,7 +15,6 @@ import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -54,8 +53,37 @@ public class LeaveApplyTool implements WriteTool {
         return SPEC;
     }
 
+    /** 校验并生成确认卡片字段，不写库。 */
     @Override
-    public Draft prepare(Map<String, Object> args, AgentContext context) {
+    public List<Field> prepare(Map<String, Object> args, AgentContext context) {
+        Leave leave = parse(args);
+        return List.of(
+                new Field("请假类型", leave.type().label()),
+                new Field("开始时间", leave.start().format(DISPLAY)),
+                new Field("结束时间", leave.end().format(DISPLAY)),
+                new Field("请假天数", leave.days().stripTrailingZeros().toPlainString() + " 天"),
+                new Field("请假事由", leave.reason()));
+    }
+
+    /** 用户确认后：用同一份参数重新校验，再提交审批流。 */
+    @Override
+    public String commit(Map<String, Object> args, AgentContext context) {
+        Leave leave = parse(args);
+        LeaveApplyRequest request = new LeaveApplyRequest();
+        request.setLeaveType(leave.type());
+        request.setStartTime(leave.start());
+        request.setEndTime(leave.end());
+        request.setDays(leave.days());
+        request.setReason(leave.reason());
+        LeaveRequestView view = leaveRequestService.apply(request);
+        return "已提交请假申请，单号 " + view.getRequestNo() + "，审批流程已启动，可在“我的流程”中跟踪进度。";
+    }
+
+    private record Leave(LeaveType type, LocalDateTime start, LocalDateTime end, BigDecimal days, String reason) {
+    }
+
+    /** 参数非法时抛 IllegalArgumentException：prepare 阶段回填给模型修正，commit 阶段提示给用户。 */
+    private Leave parse(Map<String, Object> args) {
         LeaveType type = LeaveType.fromCode(text(args, "leaveType"))
                 .orElseThrow(() -> new IllegalArgumentException("leaveType 无效，可选值：" + LeaveType.agentCodes()));
         LocalDateTime start = time(args, "startTime");
@@ -64,38 +92,11 @@ public class LeaveApplyTool implements WriteTool {
         if (reason.length() > 500) {
             throw new IllegalArgumentException("reason 不能超过 500 字");
         }
-        BigDecimal days;
         try {
-            days = periodCalculator.calculate(start, end);
+            return new Leave(type, start, end, periodCalculator.calculate(start, end), reason);
         } catch (BusinessException e) {
             throw new IllegalArgumentException(e.getMessage());
         }
-
-        Map<String, Object> normalized = new LinkedHashMap<>();
-        normalized.put("leaveType", type.code());
-        normalized.put("startTime", start.toString());
-        normalized.put("endTime", end.toString());
-        normalized.put("days", days.toPlainString());
-        normalized.put("reason", reason);
-        return new Draft(List.of(
-                new Field("请假类型", type.label()),
-                new Field("开始时间", start.format(DISPLAY)),
-                new Field("结束时间", end.format(DISPLAY)),
-                new Field("请假天数", days.stripTrailingZeros().toPlainString() + " 天"),
-                new Field("请假事由", reason)
-        ), normalized);
-    }
-
-    @Override
-    public String commit(Map<String, Object> args, AgentContext context) {
-        LeaveApplyRequest request = new LeaveApplyRequest();
-        request.setLeaveType(LeaveType.valueOf(text(args, "leaveType")));
-        request.setStartTime(LocalDateTime.parse(text(args, "startTime")));
-        request.setEndTime(LocalDateTime.parse(text(args, "endTime")));
-        request.setDays(new BigDecimal(text(args, "days")));
-        request.setReason(text(args, "reason"));
-        LeaveRequestView view = leaveRequestService.apply(request);
-        return "已提交请假申请，单号 " + view.getRequestNo() + "，审批流程已启动，可在“我的流程”中跟踪进度。";
     }
 
     private static String text(Map<String, Object> args, String name) {

@@ -35,14 +35,13 @@ class LeaveApplyToolTest {
 
     @Test
     void prepareCalculatesDaysWithoutWriting() {
-        WriteTool.Draft draft = tool.prepare(Map.of(
+        List<WriteTool.Field> fields = tool.prepare(Map.of(
                 "leaveType", "annual",
                 "startTime", "2026-07-09T09:00:00",
                 "endTime", "2026-07-10T12:00:00",
                 "reason", "回老家"), null);
 
-        assertThat(draft.args()).containsEntry("leaveType", "ANNUAL").containsEntry("days", "1.5");
-        assertThat(draft.fields()).extracting(WriteTool.Field::value)
+        assertThat(fields).extracting(WriteTool.Field::value)
                 .containsExactly("年假", "2026-07-09 09:00", "2026-07-10 12:00", "1.5 天", "回老家");
     }
 
@@ -59,13 +58,13 @@ class LeaveApplyToolTest {
     }
 
     @Test
-    void commitSubmitsLeaveRequest() {
+    void commitRevalidatesSameArgsAndSubmits() {
         LeaveRequestView view = new LeaveRequestView();
         view.setRequestNo("QJ001");
         when(service.apply(org.mockito.ArgumentMatchers.any())).thenReturn(view);
 
-        String reply = tool.commit(Map.of("leaveType", "ANNUAL", "startTime", "2026-07-09T09:00",
-                "endTime", "2026-07-09T18:00", "days", "1", "reason", "回老家"), null);
+        String reply = tool.commit(Map.of("leaveType", "annual", "startTime", "2026-07-09T09:00:00",
+                "endTime", "2026-07-09T18:00:00", "reason", "回老家"), null);
 
         ArgumentCaptor<LeaveApplyRequest> captor = ArgumentCaptor.forClass(LeaveApplyRequest.class);
         verify(service).apply(captor.capture());

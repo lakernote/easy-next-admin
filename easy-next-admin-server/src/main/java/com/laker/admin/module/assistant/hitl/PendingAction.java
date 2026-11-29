@@ -25,11 +25,10 @@ import java.util.stream.Collectors;
  *
  * @param id         动作 ID，确认/取消时必须带上，防止点到旧卡片
  * @param write      是否写 Tool；读 Tool 只会处于 NEED_INPUT
- * @param args       本次 Tool 调用的参数（含默认值），与参数 Schema 同形；模型补充/修改时在它基础上合并
- * @param commitArgs 仅 NEED_CONFIRM：{@link WriteTool.Draft#args()}，确认后原样交给 commit，不再经过模型
+ * @param args       本次 Tool 调用的参数（含默认值）：模型补充/修改时在它基础上合并；确认时原样交给 commit
  */
 public record PendingAction(String id, String tool, String title, boolean write, Map<String, Object> args,
-                            Map<String, Object> commitArgs, List<WriteTool.Field> fields,
+                            List<WriteTool.Field> fields,
                             List<Input> missing, List<Input> optional, LocalDateTime expiresAt) {
 
     /** 有效期。 */
@@ -37,7 +36,6 @@ public record PendingAction(String id, String tool, String title, boolean write,
 
     public PendingAction {
         args = args == null ? Map.of() : Collections.unmodifiableMap(new LinkedHashMap<>(args));
-        commitArgs = commitArgs == null ? Map.of() : Collections.unmodifiableMap(new LinkedHashMap<>(commitArgs));
         fields = fields == null ? List.of() : List.copyOf(fields);
         missing = missing == null ? List.of() : List.copyOf(missing);
         optional = optional == null ? List.of() : List.copyOf(optional);
@@ -56,14 +54,14 @@ public record PendingAction(String id, String tool, String title, boolean write,
                 .filter(p -> args.get(p.name()) != null)
                 .map(p -> new WriteTool.Field(p.label(), p.display(args.get(p.name()))))
                 .toList();
-        return new PendingAction(newId(), spec.name(), spec.title(), write, args, Map.of(), fields,
+        return new PendingAction(newId(), spec.name(), spec.title(), write, args, fields,
                 Input.of(spec.missing(args)), Input.of(spec.unfilledOptional(args)), now.plusMinutes(EXPIRE_MINUTES));
     }
 
-    /** 写 Tool 草稿完整，等待确认。{@code args} 为调用参数，用于计算还没填的选填项。 */
-    public static PendingAction needConfirm(ToolSpec spec, Map<String, Object> args, WriteTool.Draft draft,
+    /** 写 Tool 参数齐全、prepare 通过，等待确认。 */
+    public static PendingAction needConfirm(ToolSpec spec, Map<String, Object> args, List<WriteTool.Field> fields,
                                             LocalDateTime now) {
-        return new PendingAction(newId(), spec.name(), spec.title(), true, args, draft.args(), draft.fields(), List.of(),
+        return new PendingAction(newId(), spec.name(), spec.title(), true, args, fields, List.of(),
                 Input.of(spec.unfilledOptional(args)), now.plusMinutes(EXPIRE_MINUTES));
     }
 

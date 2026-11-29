@@ -7,5 +7,5 @@ import java.time.ZonedDateTime;
  *
  * @param now 本轮请求时间（带时区），用于把“明天”“下周一”换算成具体日期
  */
-public record AgentContext(Long userId, String userName, Long conversationId, ZonedDateTime now) {
+public record AgentContext(Long userId, String userName, ZonedDateTime now) {
 }

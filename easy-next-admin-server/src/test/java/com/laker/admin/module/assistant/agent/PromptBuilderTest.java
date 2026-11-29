@@ -18,7 +18,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 class PromptBuilderTest {
     private final PromptBuilder builder = new PromptBuilder(new EasyJsonCodec(new ObjectMapper()));
-    private final AgentContext context = new AgentContext(1L, "张三", 9L,
+    private final AgentContext context = new AgentContext(1L, "张三",
             ZonedDateTime.of(2026, 7, 8, 10, 30, 0, 0, ZoneId.of("Asia/Shanghai")));
 
     @Test
@@ -31,7 +31,7 @@ class PromptBuilderTest {
                 MessageType.SYSTEM, MessageType.USER, MessageType.ASSISTANT, MessageType.SYSTEM, MessageType.USER);
         assertThat(messages.get(0).getText()).as("固定规则单独在最前，便于缓存").isEqualTo(PromptBuilder.SYSTEM_PROMPT);
         assertThat(messages.get(3).getText()).as("动态上下文在历史之后、本轮问题之前").startsWith("## 运行上下文\n{").contains(
-                "\"now\":\"2026-07-08 10:30\"", "\"weekday\":\"星期三\"", "\"user\":\"张三\"", "\"pendingAction\":null");
+                "\"now\":\"2026-07-08 10:30\"", "\"weekday\":\"星期三\"", "\"user\":\"张三\"").doesNotContain("pendingAction");
         assertThat(messages.get(4).getText()).isEqualTo("怎么请假");
     }
 
@@ -52,6 +52,19 @@ class PromptBuilderTest {
 
         assertThat(contextJson).contains("\"tool\":\"leave_apply\"", "\"status\":\"NEED_INPUT\"",
                 "\"args\":{\"leaveType\":\"ANNUAL\"}", "\"missing\":[\"reason\"]");
+    }
+
+    @Test
+    void replaysChoiceOptionsSoUserCanAnswerByIndex() {
+        AiMessage choice = message(AiMessage.ASSISTANT, "你想了解哪一项？");
+        choice.setStatus(AgentResult.Status.NEED_CHOICE.name());
+        choice.setCardJson("{\"question\":\"你想了解哪一项？\",\"options\":[\"请假天数怎么计算\",\"请假审批流程\"],\"multiple\":false}");
+
+        List<Message> messages = builder.build(context, null,
+                List.of(message(AiMessage.USER, "请假怎么算？"), choice), "第二个");
+
+        assertThat(messages.get(2).getText())
+                .isEqualTo("你想了解哪一项？\n选项：1. 请假天数怎么计算；2. 请假审批流程（单选）");
     }
 
     private static AiMessage message(String role, String content) {

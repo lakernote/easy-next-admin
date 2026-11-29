@@ -68,10 +68,9 @@ class AssistantHumanInTheLoopIntegrationTest {
         ChatResponse second = chat(first.conversationId(), "明天全天，回老家");
         assertThat(second.status()).isEqualTo("NEED_CONFIRM");
         assertThat(second.activeActionId()).isEqualTo(second.action().id());
-        assertThat(second.action().args()).as("给模型看的参数与 Schema 同形").doesNotContainKey("days");
-        assertThat(second.action().commitArgs()).containsKey("days");
+        assertThat(second.action().fields()).extracting(f -> f.value()).contains("1 天");
 
-        when(llm.chat(anyList(), anyList(), any())).thenReturn(LlmClient.Reply.text("年假按工作日计算"));
+        when(llm.chat(anyList(), anyList(), any())).thenReturn(LlmClient.Reply.text("请假按半天计算"));
         ChatResponse aside = chat(first.conversationId(), "年假怎么算");
         assertThat(aside.activeActionId()).as("插问别的问题，草稿保留").isEqualTo(second.action().id());
 
@@ -149,6 +148,6 @@ class AssistantHumanInTheLoopIntegrationTest {
     }
 
     private static AgentContext context(Long conversationId) {
-        return new AgentContext(USER_ID, "admin", conversationId, ZonedDateTime.now());
+        return new AgentContext(USER_ID, "admin", ZonedDateTime.now());
     }
 }
