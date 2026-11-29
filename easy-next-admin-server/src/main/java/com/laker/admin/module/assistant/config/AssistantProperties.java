@@ -26,9 +26,9 @@ public class AssistantProperties {
         /** 为空时不发送 Authorization 头（本地模型）。 */
         private String apiKey;
         private String model = "gpt-6-luna";
-        /** 单次模型调用超时；推理模型会先“思考”，不宜太短。 */
+        /** 单次模型调用超时；开启推理时模型会先“思考”，不宜太短。 */
         private Duration timeout = Duration.ofSeconds(60);
-        /** 推理强度 low / medium / high；为空不发送（非推理模型需置空）。 */
+        /** 推理开关：none 关闭（默认）；low / medium / high 开启；为空不发送（不认识该参数的模型置空）。 */
         private String reasoningEffort = "none";
         /** 为空不发送。OpenAI 新模型不要设置；reasoning-effort 置空的普通模型建议 0。 */
         private Double temperature;
