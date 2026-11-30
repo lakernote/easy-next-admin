@@ -1,6 +1,5 @@
 package com.laker.admin.module.assistant.agent;
 
-import com.fasterxml.jackson.databind.JsonNode;
 import com.laker.admin.module.assistant.tool.ToolSpec;
 import org.springframework.ai.chat.messages.Message;
 
@@ -21,18 +20,11 @@ public interface LlmClient {
 
     /**
      * 模型的一次回复：要么有 text（直接回答），要么有 toolCalls（要求调用 Tool），也可能都有。
-     *
-     * @param rawOutput Responses API 的原始 output 条目（含加密推理），下一次请求原样回传；Chat Completions 为空
      */
-    record Reply(String text, List<ToolCall> toolCalls, List<JsonNode> rawOutput) {
+    record Reply(String text, List<ToolCall> toolCalls) {
         public Reply {
             text = text == null ? "" : text;
             toolCalls = toolCalls == null ? List.of() : List.copyOf(toolCalls);
-            rawOutput = rawOutput == null ? List.of() : List.copyOf(rawOutput);
-        }
-
-        public Reply(String text, List<ToolCall> toolCalls) {
-            this(text, toolCalls, List.of());
         }
 
         public static Reply text(String text) {

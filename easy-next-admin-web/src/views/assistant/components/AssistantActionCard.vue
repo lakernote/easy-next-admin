@@ -1,57 +1,58 @@
 <template>
   <section class="assistant-action-card" :class="{ 'is-inactive': !active }">
     <header>
-      <span class="action-kicker">{{ confirmable ? '待确认操作' : '待补充信息' }}</span>
-      <strong>{{ action.title }}</strong>
+      <span class="action-kicker">{{ kicker }}</span>
+      <strong v-if="action.tool">{{ action.title }}</strong>
     </header>
 
     <dl v-if="action.fields.length" class="action-fields">
       <template v-for="field in action.fields" :key="field.label">
         <dt>{{ field.label }}</dt>
-        <dd>{{ field.value }}</dd>
+        <dd :class="{ 'is-changed': changed.has(field.label) }">
+          {{ field.value }}
+          <el-tag v-if="changed.has(field.label)" size="small" type="success" effect="plain">已修改</el-tag>
+        </dd>
       </template>
     </dl>
 
-    <!-- 必填：缺了不能继续；选填：可不填。有候选值的直接点选，其余在对话框里说 -->
-    <div v-if="action.missing.length || action.optional?.length" class="action-missing">
-      <p v-if="action.missing.length">还需要补充：{{ labels(action.missing) }}</p>
-      <small v-if="action.optional?.length">选填（可不填）：{{ labels(action.optional) }}</small>
-      <template v-if="active">
-        <div v-for="item in pickable" :key="item.name" class="action-options">
-          <span>{{ item.label }}</span>
-          <el-button
-            v-for="option in item.options"
-            :key="option.value"
-            size="small"
-            :disabled="busy"
-            @click="emit('supply', `${item.label}：${option.label}`)"
-          >
-            {{ option.label }}
-          </el-button>
-        </div>
-        <small>其他信息请直接在对话框里告诉助手。</small>
-      </template>
+    <!-- 选项 A/B/C + 自定义回答：都作为一条普通消息发给模型 -->
+    <div v-if="action.options.length" class="action-options">
+      <button
+        v-for="(option, index) in action.options"
+        :key="option"
+        type="button"
+        class="action-option"
+        :class="{ 'is-selected': selected.includes(option) }"
+        :disabled="!active || busy"
+        @click="pick(option)"
+      >
+        <span class="option-letter">{{ letter(index) }}</span>
+        <span>{{ option }}</span>
+      </button>
+      <div v-if="active" class="action-option is-custom">
+        <span class="option-letter">{{ letter(action.options.length) }}</span>
+        <el-input
+          v-model="custom"
+          size="small"
+          maxlength="200"
+          placeholder="其他，直接输入"
+          :disabled="busy"
+          @keydown.enter.prevent="send"
+        />
+      </div>
     </div>
 
-    <el-input
-      v-if="active && cancelling"
-      v-model="reason"
-      type="textarea"
-      :autosize="{ minRows: 1, maxRows: 3 }"
-      maxlength="200"
-      placeholder="取消理由（可选）"
-    />
+    <p v-if="active && hint" class="action-hint">{{ hint }}</p>
 
     <footer v-if="active">
       <span v-if="expiresText" class="action-expire">{{ expiresText }} 前有效</span>
-      <div v-if="cancelling" class="action-buttons">
-        <el-button :disabled="busy" @click="cancelling = false">返回</el-button>
-        <el-button type="danger" plain :loading="busy" @click="emit('decide', action, 'CANCEL', reason.trim())">
-          确认取消
+      <div class="action-buttons">
+        <el-button :disabled="busy" @click="emit('decide', action, 'CANCEL')">
+          {{ action.write ? '取消' : '跳过' }}
         </el-button>
-      </div>
-      <div v-else class="action-buttons">
-        <el-button :disabled="busy" @click="cancelling = true">取消</el-button>
+        <el-button v-if="action.options.length" type="primary" :disabled="busy || !answer" @click="send">
+          发送
+        </el-button>
         <el-button v-if="confirmable" type="primary" :loading="busy" @click="emit('decide', action, 'CONFIRM')">
           确认提交
         </el-button>
@@ -63,31 +64,51 @@
 
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { isConfirmable, type ActionDecision, type ActionInput, type PendingAction } from '@/features/assistant/types'
+import { isConfirmable, type ActionDecision, type PendingAction } from '@/features/assistant/types'
 
 const props = defineProps<{ action: PendingAction; active: boolean; busy?: boolean }>()
 
 const emit = defineEmits<{
-  /** 确认 / 取消：直接调后端，不经过模型 */
-  decide: [action: PendingAction, decision: ActionDecision, reason?: string]
-  /** 补充参数：作为一条普通消息发给模型 */
-  supply: [text: string]
+  /** 确认 / 取消（跳过）：直接调后端，不经过模型 */
+  decide: [action: PendingAction, decision: ActionDecision]
+  /** 选项或自定义回答：作为一条普通消息发给模型，有 Tool 的由后端合并进草稿 */
+  reply: [text: string]
 }>()
 
-const cancelling = ref(false)
-const reason = ref('')
+const selected = ref<string[]>([])
+const custom = ref('')
 const confirmable = computed(() => isConfirmable(props.action))
-const pickable = computed(() =>
-  [...props.action.missing, ...(props.action.optional ?? [])].filter(item => item.options?.length)
-)
-const labels = (items: ActionInput[]) => items.map(item => item.label).join('、')
+const changed = computed(() => new Set(props.action.changed ?? []))
+const kicker = computed(() => (confirmable.value ? '待确认' : props.action.tool ? '待补充' : '请选择'))
+const hint = computed(() => {
+  if (confirmable.value) return '要修改直接在下方说，例如“改成后天下午”。'
+  if (!props.action.options.length) return '直接在下方告诉助手，例如“明天全天，回老家”。'
+  return props.action.multiple ? '可多选，选好后点“发送”。' : ''
+})
+const answer = computed(() => [...selected.value, custom.value.trim()].filter(Boolean).join('、'))
 const expiresText = computed(() => props.action.expiresAt?.slice(11, 16) || '')
+const letter = (index: number) => String.fromCharCode(65 + index)
+
+/** 单选点了就发；多选先勾选，再点“发送” */
+function pick(option: string) {
+  if (!props.action.multiple) {
+    emit('reply', option)
+    return
+  }
+  selected.value = selected.value.includes(option)
+    ? selected.value.filter(item => item !== option)
+    : [...selected.value, option]
+}
+
+function send() {
+  if (answer.value && !props.busy) emit('reply', answer.value)
+}
 
 watch(
   () => props.action.id,
   () => {
-    cancelling.value = false
-    reason.value = ''
+    selected.value = []
+    custom.value = ''
   }
 )
 </script>
@@ -121,8 +142,8 @@ header strong {
 
 .action-kicker,
 .action-inactive,
-.action-expire,
-.action-missing small {
+.action-hint,
+.action-expire {
   margin: 0;
   color: var(--el-text-color-secondary);
   font-size: 12px;
@@ -145,27 +166,60 @@ header strong {
   overflow-wrap: anywhere;
 }
 
-.action-missing {
-  display: grid;
-  gap: 8px;
+.action-fields dd.is-changed {
+  color: var(--el-color-success-dark-2);
+  font-weight: 600;
 }
 
-.action-missing p {
-  margin: 0;
-  color: var(--el-color-warning-dark-2);
-  font-size: 13px;
+.action-fields dd .el-tag {
+  margin-left: 6px;
+  font-weight: normal;
 }
 
 .action-options {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
+  display: grid;
   gap: 6px;
-  font-size: 12px;
 }
 
-.action-options .el-button {
-  margin: 0;
+.action-option {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 10px;
+  border: 1px solid var(--el-border-color);
+  border-radius: 8px;
+  background: var(--el-bg-color);
+  color: var(--el-text-color-primary);
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.action-option:hover:not(:disabled),
+.action-option.is-selected {
+  border-color: var(--el-color-primary);
+  background: var(--el-color-primary-light-9);
+}
+
+.action-option:disabled {
+  cursor: default;
+  color: var(--el-text-color-secondary);
+}
+
+.action-option.is-custom {
+  cursor: default;
+}
+
+.option-letter {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  border-radius: 4px;
+  background: var(--el-fill-color);
+  color: var(--el-text-color-secondary);
+  font-size: 12px;
+  line-height: 20px;
+  text-align: center;
 }
 
 footer {

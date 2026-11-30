@@ -115,7 +115,7 @@ class AssistantScenarioWalkthroughTest {
         model(tool("leave_apply", "{\"leaveType\":\"ANNUAL\",\"startTime\":\"2026-07-09T09:00:00\","
                 + "\"endTime\":\"2026-07-09T18:00:00\",\"reason\":\"回老家\"}"));
         ChatResponse r = chat(null, "帮我请明天一天年假，回老家");
-        assertThat(r.status()).isEqualTo("NEED_CONFIRM");
+        assertThat(r.status()).isEqualTo("WAITING");
 
         ChatResponse done = decide(r, r.action().id(), ActionDecisionRequest.Decision.CONFIRM, null);
         assertThat(done.reply()).contains("QJ202607080001");
@@ -143,16 +143,16 @@ class AssistantScenarioWalkthroughTest {
         title("S4a 补参数（写 Tool）：点选 + 打字补充 → 确认");
         model(tool("leave_apply", "{\"leaveType\":null,\"startTime\":null,\"endTime\":null,\"reason\":null}"));
         ChatResponse r1 = chat(null, "我想请个假");
-        assertThat(r1.status()).isEqualTo("NEED_INPUT");
+        assertThat(r1.status()).isEqualTo("WAITING");
 
         model(tool("leave_apply", "{\"leaveType\":\"ANNUAL\",\"startTime\":null,\"endTime\":null,\"reason\":null}"));
         ChatResponse r2 = chat(r1.conversationId(), "请假类型：年假");
-        assertThat(r2.status()).isEqualTo("NEED_INPUT");
+        assertThat(r2.status()).isEqualTo("WAITING");
 
         model(tool("leave_apply", "{\"leaveType\":\"ANNUAL\",\"startTime\":\"2026-07-09T09:00:00\","
                 + "\"endTime\":\"2026-07-10T18:00:00\",\"reason\":\"回老家\"}"));
         ChatResponse r3 = chat(r1.conversationId(), "明天和后天，回老家");
-        assertThat(r3.status()).isEqualTo("NEED_CONFIRM");
+        assertThat(r3.status()).isEqualTo("WAITING");
 
         decide(r3, r3.action().id(), ActionDecisionRequest.Decision.CONFIRM, null);
     }
@@ -225,7 +225,7 @@ class AssistantScenarioWalkthroughTest {
         model(tool("ask_user_choice", "{\"question\":\"你想了解哪一项？\","
                 + "\"options\":[\"请假天数怎么计算\",\"请假审批流程\"],\"multiple\":null}"));
         ChatResponse r1 = chat(null, "请假怎么算？");
-        assertThat(r1.status()).isEqualTo("NEED_CHOICE");
+        assertThat(r1.status()).isEqualTo("WAITING");
 
         model(tool("help_doc_search", "{\"query\":\"请假 审批 流程\",\"topK\":null}"));
         model(text("提交后依次经过：部门审批 → 超过 3 天追加总经办复核 → 行政备案。\n\n来源：《请假申请》"));
@@ -257,7 +257,7 @@ class AssistantScenarioWalkthroughTest {
                         + "\"endTime\":\"2026-07-15T18:00:00\",\"reason\":\"回老家\"}")));
         model(text("请假按半天计算：09:00 到 18:00 算 1 天，跨天时每天按 2 个半天累计，下周一到周三共 3 天。\n\n来源：《请假申请》"));
         ChatResponse r1 = chat(null, "年假怎么算？顺便帮我请下周一到周三的年假，回老家");
-        assertThat(r1.status()).isEqualTo("NEED_CONFIRM");
+        assertThat(r1.status()).isEqualTo("WAITING");
         assertThat(r1.reply()).as("模型总结查到的规则 + 系统固定提示").contains("半天计算", "3 天").endsWith("确认前不会提交。");
     }
 
@@ -370,12 +370,11 @@ class AssistantScenarioWalkthroughTest {
         PendingAction a = r.action();
         if (a != null) {
             LOG.append("\naction.id=").append(shortId(a.id())).append(" tool=").append(a.tool()).append(" write=").append(a.write())
+                    .append("\naction.question=").append(a.question())
                     .append("\naction.args=").append(json.toJson(a.args()))
-                    .append("\naction.missing=").append(a.missing().stream().map(PendingAction.Input::name).toList())
+                    .append("\naction.missing=").append(a.missing())
+                    .append("\naction.options=").append(a.options())
                     .append("\naction.fields=").append(a.fields().stream().map(f -> f.label() + "=" + f.value()).toList());
-        }
-        if (r.choice() != null) {
-            LOG.append("\nchoice=").append(json.toJson(r.choice()));
         }
         LOG.append("\n```\n");
         AiConversation c = conversationMapper.selectById(r.conversationId());

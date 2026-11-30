@@ -18,21 +18,20 @@ describe('AssistantChatView', () => {
     expect(panel).not.toContain('@/api/request')
   })
 
-  it('handles human in the loop: supply params, confirm, cancel and choice', () => {
+  it('handles human in the loop with one card: options, custom reply, confirm and cancel', () => {
     const panel = read('components/AssistantChatPanel.vue')
     const action = read('components/AssistantActionCard.vue')
-    const choice = read('components/AssistantChoiceCard.vue')
 
     expect(panel).toContain('decideAssistantAction')
     expect(panel).toContain('@decide="decideAction"')
-    expect(panel).toContain('@supply="sendText"')
-    expect(panel).toContain('@choose="sendText"')
+    expect(panel).toContain('@reply="sendText"')
     expect(panel).toContain('activeActionId')
+    expect(panel).not.toContain('AssistantChoiceCard')
     expect(action).toContain("'CONFIRM'")
     expect(action).toContain("'CANCEL'")
-    expect(action).toContain('action.missing')
-    expect(choice).toContain('提交选择')
-    expect(choice).not.toContain('v-html')
+    expect(action).toContain('action.options')
+    expect(action).toContain('其他，直接输入')
+    expect(action).not.toContain('v-html')
   })
 
   it('lists and deletes conversation history', () => {

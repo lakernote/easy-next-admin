@@ -40,36 +40,13 @@ class OpenAiResponsesLlmClientTest {
     }
 
     @Test
-    void replaysRawOutputIncludingReasoningWithToolResults() throws Exception {
-        LlmClient.Reply reply = client.parse(mapper.readTree("""
-                {"output":[
-                  {"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"gAAA"},
-                  {"type":"function_call","id":"fc_1","call_id":"call_1","name":"echo","arguments":"{}"}]}
-                """));
-        AssistantMessage assistant = AssistantMessage.builder().content(reply.text())
-                .toolCalls(List.of(new AssistantMessage.ToolCall("call_1", "function", "echo", "{}")))
-                .properties(Map.of(AgentLoop.RAW_OUTPUT, reply.rawOutput()))
-                .build();
-
-        List<Map<String, Object>> input = OpenAiResponsesLlmClient.input(List.of(new UserMessage("hi"), assistant));
-
-        assertThat(input).hasSize(3);
-        assertThat(input.get(1)).containsEntry("type", "reasoning").containsEntry("encrypted_content", "gAAA");
-        assertThat(input.get(2)).containsEntry("type", "function_call").containsEntry("call_id", "call_1");
-        AssistantProperties reasoning = new AssistantProperties();
-        reasoning.getModel().setReasoningEffort("low");
-        assertThat(new OpenAiResponsesLlmClient(reasoning, mapper).request(List.of(), List.of(), false))
-                .as("开启推理时才要加密推理条目").containsEntry("include", List.of("reasoning.encrypted_content"));
-    }
-
-    @Test
     void requestSendsToolsOnlyWhenPresent() {
         ToolSpec spec = new ToolSpec("echo", "回声", "返回 query",
                 List.of(ToolSpec.Param.required("query", "检索词", "string", "")));
 
         Map<String, Object> withTools = client.request(List.of(new UserMessage("hi")), List.of(spec), true);
         assertThat(withTools).containsEntry("model", "gpt-6-luna")
-                .containsEntry("reasoning", Map.of("effort", "none")).doesNotContainKey("include")
+                .containsEntry("reasoning", Map.of("effort", "none"))
                 .containsEntry("store", false)
                 .containsEntry("max_output_tokens", 4000).doesNotContainKey("temperature");
         assertThat((List<?>) withTools.get("tools")).singleElement()
@@ -81,7 +58,7 @@ class OpenAiResponsesLlmClientTest {
         AssistantProperties plain = new AssistantProperties();
         plain.getModel().setReasoningEffort("");
         assertThat(new OpenAiResponsesLlmClient(plain, mapper).request(List.of(), List.of(), false))
-                .as("普通模型：不发任何推理参数").doesNotContainKeys("reasoning", "include");
+                .as("普通模型：不发任何推理参数").doesNotContainKey("reasoning");
     }
 
     @Test

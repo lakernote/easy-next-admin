@@ -26,13 +26,13 @@ public class AssistantProperties {
         /** 为空时不发送 Authorization 头（本地模型）。 */
         private String apiKey;
         private String model = "gpt-6-luna";
-        /** 单次模型调用超时；开启推理时模型会先“思考”，不宜太短。 */
+        /** 单次模型调用超时。 */
         private Duration timeout = Duration.ofSeconds(60);
-        /** 推理开关：none 关闭（默认）；low / medium / high 开启；为空不发送（不认识该参数的模型置空）。 */
+        /** 默认 none 关闭推理（OpenAI 新模型）；为空不发送（不认识该参数的模型置空）。 */
         private String reasoningEffort = "none";
         /** 为空不发送。OpenAI 新模型不要设置；reasoning-effort 置空的普通模型建议 0。 */
         private Double temperature;
-        /** 单次输出上限（Responses: max_output_tokens；Chat Completions: max_completion_tokens），含思考 Token。 */
+        /** 单次输出上限（Responses: max_output_tokens；Chat Completions: max_completion_tokens）。 */
         private Integer maxCompletionTokens = 4000;
         /** Tool 定义是否以 strict 模式发送（OpenAI 推荐开启）；模型网关不支持时关闭。 */
         private boolean strictTools = true;

@@ -4,7 +4,7 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.laker.admin.infrastructure.json.EasyJsonCodec;
 import com.laker.admin.module.assistant.config.AssistantProperties;
 import com.laker.admin.module.assistant.hitl.PendingAction;
-import com.laker.admin.module.assistant.hitl.UserChoice;
+import com.laker.admin.module.assistant.hitl.AskUserChoice;
 import com.laker.admin.module.assistant.tool.AssistantTool;
 import com.laker.admin.module.assistant.tool.ReadTool;
 import com.laker.admin.module.assistant.tool.ToolRegistry;
@@ -34,24 +34,23 @@ import java.util.function.Consumer;
  *     for call in reply.tool_calls:                  // 模型可能一次给多个调用（并行调用），按顺序处理
  *         参数不是 JSON / Tool 不存在 → messages += tool(错误)        // 让模型自己修正
  *         会出卡（选择题 / 缺必填 / 写）且本轮已有 card → messages += tool(“未执行”)，记入 skipped  // 不执行 prepare
- *         ask_user_choice           → return NEED_CHOICE              // 问题本身就是回复
- *         缺必填参数（读写一样）     → card = NEED_INPUT
+ *         ask_user_choice           → card = 选择题
+ *         调用的是当前卡片的 Tool     → args = 卡片.args + 本次非 null 参数   // 模型只需给新增 / 改动的参数
+ *         缺必填参数（读写一样）     → card = 补参数
  *         ReadTool                  → messages += tool(结果)          // 读没有副作用，照常执行
- *         WriteTool                 → prepare() → card = NEED_CONFIRM；参数非法 → messages += tool(错误)
+ *         WriteTool                 → prepare() → card = 确认；参数非法 → messages += tool(错误)
  *     if card:
  *         summary = 本轮查到过数据 ? llm.chat(messages, 无 tools) : ""    // 只在有内容要组织时多调一次
- *         return card 的状态 + summary + 系统固定提示（核对/补充 + skipped）
+ *         return WAITING(card)，回复 = summary + 卡片问题 + skipped
  * </pre>
- * 卡片状态（“确认前不会提交”“还需补充 xx”“另有 xx 未办理”）由后端固定生成，模型的文字不能覆盖。
- * 一个会话同时只有一张卡片。
+ * 卡片问题（“确认前不会提交”“还需补充 xx”）和“另有 xx 未办理”由后端固定生成，模型的文字不能覆盖。
+ * 一个会话同时只有一张卡片；补充 / 修改草稿会生成新版卡片（新 id），并标出改动字段。
  */
 @Slf4j
 @Component
 public class AgentLoop {
     private static final TypeReference<Map<String, Object>> MAP = new TypeReference<>() {
     };
-    /** AssistantMessage 上保存模型原始 output 的属性名，Responses 客户端下次请求原样回传（含加密推理）。 */
-    public static final String RAW_OUTPUT = "rawOutput";
 
     private final LlmClient llm;
     private final ToolRegistry tools;
@@ -67,16 +66,27 @@ public class AgentLoop {
 
     /** 本轮的状态：至多一张卡片、是否查到过数据、因已有卡片而跳过的事项。 */
     private static final class Turn {
+        /** 本轮开始时会话上的草稿：补充 / 修改时作为合并基础 */
+        final PendingAction draft;
         PendingAction card;
         boolean readData;
         final List<String> skipped = new ArrayList<>();
+
+        Turn(PendingAction draft) {
+            this.draft = draft;
+        }
     }
 
     public AgentResult run(List<Message> prompt, AgentContext context, AgentListener listener) {
+        return run(prompt, context, null, listener);
+    }
+
+    /** @param draft 会话当前的草稿（可为 null）：模型再次调用同一个 Tool 时，参数在它的基础上合并 */
+    public AgentResult run(List<Message> prompt, AgentContext context, PendingAction draft, AgentListener listener) {
         List<Message> messages = new ArrayList<>(prompt);
         List<ToolSpec> specs = new ArrayList<>(tools.specs());
-        specs.add(UserChoice.SPEC);
-        Turn turn = new Turn();
+        specs.add(AskUserChoice.SPEC);
+        Turn turn = new Turn(draft);
 
         for (int step = 1; step <= maxSteps; step++) {
             checkCancelled(listener);
@@ -92,13 +102,9 @@ public class AgentLoop {
                     .toolCalls(reply.toolCalls().stream()
                             .map(c -> new AssistantMessage.ToolCall(c.id(), "function", c.name(), c.arguments()))
                             .toList())
-                    .properties(reply.rawOutput().isEmpty() ? Map.of() : Map.of(RAW_OUTPUT, reply.rawOutput()))
                     .build());
             for (LlmClient.ToolCall call : reply.toolCalls()) {
-                UserChoice choice = handle(call, context, listener, messages, turn);
-                if (choice != null) {
-                    return AgentResult.ask(choice);
-                }
+                handle(call, context, listener, messages, turn);
             }
             if (turn.card != null) {
                 String summary = turn.readData ? summarize(messages, listener) : "";
@@ -108,40 +114,45 @@ public class AgentLoop {
         return AgentResult.answered("这个问题步骤较多，我没能在限定步数内完成，请换个说法或拆小一点再试。");
     }
 
-    /** 处理一个 tool_call：结果回填到 messages、卡片记到 turn；只有选择题需要立刻返回。 */
-    private UserChoice handle(LlmClient.ToolCall call, AgentContext context, AgentListener listener,
+    /** 处理一个 tool_call：结果回填到 messages、卡片记到 turn。 */
+    private void handle(LlmClient.ToolCall call, AgentContext context, AgentListener listener,
                               List<Message> messages, Turn turn) {
         Map<String, Object> args;
         try {
             args = parseArgs(call.arguments());
         } catch (RuntimeException e) {
             observe(messages, call, error("参数不是合法 JSON 对象"));
-            return null;
+            return;
         }
-        if (UserChoice.SPEC.name().equals(call.name())) {
+        if (AskUserChoice.SPEC.name().equals(call.name())) {
             if (turn.card != null) {
-                skip(messages, call, UserChoice.SPEC.title(), turn);
-                return null;
+                skip(messages, call, AskUserChoice.SPEC.title(), turn);
+                return;
             }
             try {
-                return UserChoice.from(args);
+                setCard(messages, call, turn, AskUserChoice.card(args, context.now().toLocalDateTime()));
             } catch (IllegalArgumentException e) {
                 observe(messages, call, error(e.getMessage()));
-                return null;
             }
+            return;
         }
         AssistantTool tool = tools.find(call.name()).orElse(null);
         if (tool == null) {
             observe(messages, call, error("不存在工具 " + call.name()));
-            return null;
+            return;
         }
         ToolSpec spec = tool.spec();
+        if (turn.draft != null && spec.name().equals(turn.draft.tool())) {
+            Map<String, Object> merged = new LinkedHashMap<>(turn.draft.args());
+            merged.putAll(args);
+            args = merged;
+        }
         // 选填：没给就用默认值，不追问；必填：缺了就出卡让用户补（读写一致）
         args = spec.withDefaults(args);
         boolean missing = !spec.missing(args).isEmpty();
         if ((missing || tool instanceof WriteTool) && turn.card != null) {
             skip(messages, call, spec.title(), turn);
-            return null;
+            return;
         }
         listener.progress("调用工具：" + spec.title());
 
@@ -165,13 +176,20 @@ public class AgentLoop {
                 observe(messages, call, error(e.getMessage()));
             }
         }
-        return null;
     }
 
-    /** 卡片作为 Tool 结果告诉模型：已弹给用户、尚未执行，提示语由系统负责。 */
+    /**
+     * 卡片作为 Tool 结果告诉模型：已弹给用户、尚未执行，提示语由系统负责。
+     * 会话上同时只有一张卡片：一次性卡片（选择题、读 Tool 补参数）不能顶掉待确认的写草稿，改让模型直接用文字问。
+     */
     private void setCard(List<Message> messages, LlmClient.ToolCall call, Turn turn, PendingAction card) {
-        turn.card = card;
-        observe(messages, call, result(true, "data", Map.of("status", card.status().name(),
+        if (!card.write() && turn.draft != null && turn.draft.write()) {
+            observe(messages, call, error("用户还有一张「" + turn.draft.title() + "」草稿待确认，为保留草稿本次不弹卡片；"
+                    + "请直接用文字向用户提问（" + card.question() + "），有选项就列在回复里"));
+            return;
+        }
+        turn.card = card.revisionOf(turn.draft);
+        observe(messages, call, result(true, "data", Map.of("status", AgentResult.Status.WAITING.name(),
                 "message", "卡片已弹给用户，尚未执行；卡片的提示语由系统固定展示，你不用再复述")));
     }
 

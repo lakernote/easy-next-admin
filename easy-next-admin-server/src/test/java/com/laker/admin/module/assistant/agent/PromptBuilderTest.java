@@ -50,14 +50,14 @@ class PromptBuilderTest {
 
         String contextJson = builder.build(context, pending, List.of(), "回老家").get(1).getText();
 
-        assertThat(contextJson).contains("\"tool\":\"leave_apply\"", "\"status\":\"NEED_INPUT\"",
+        assertThat(contextJson).contains("\"question\":\"「请假申请」还需要补充：请假事由。\"", "\"tool\":\"leave_apply\"",
                 "\"args\":{\"leaveType\":\"ANNUAL\"}", "\"missing\":[\"reason\"]");
     }
 
     @Test
     void replaysChoiceOptionsSoUserCanAnswerByIndex() {
         AiMessage choice = message(AiMessage.ASSISTANT, "你想了解哪一项？");
-        choice.setStatus(AgentResult.Status.NEED_CHOICE.name());
+        choice.setStatus(AgentResult.Status.WAITING.name());
         choice.setCardJson("{\"question\":\"你想了解哪一项？\",\"options\":[\"请假天数怎么计算\",\"请假审批流程\"],\"multiple\":false}");
 
         List<Message> messages = builder.build(context, null,

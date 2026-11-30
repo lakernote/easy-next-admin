@@ -22,7 +22,7 @@ public class AiMessage {
     private String content;
     /** {@link com.laker.admin.module.assistant.agent.AgentResult.Status} 名称。 */
     private String status;
-    /** 卡片快照：PendingAction 或 UserChoice 的 JSON，用于历史回放。 */
+    /** 卡片快照：PendingAction 的 JSON，用于历史回放。 */
     private String cardJson;
     private LocalDateTime createdAt;
 }

@@ -941,8 +941,8 @@ CREATE TABLE `ai_message` (
   `user_id` bigint NOT NULL COMMENT '会话所属用户ID',
   `role` varchar(16) NOT NULL COMMENT 'USER 或 ASSISTANT',
   `content` text NOT NULL COMMENT '消息正文',
-  `status` varchar(32) DEFAULT NULL COMMENT '助手回复状态：ANSWERED/NEED_INPUT/NEED_CONFIRM/NEED_CHOICE/FAILED',
-  `card_json` text COMMENT '卡片快照：PendingAction 或 UserChoice JSON',
+  `status` varchar(32) DEFAULT NULL COMMENT '助手回复状态：ANSWERED/WAITING/FAILED',
+  `card_json` text COMMENT '卡片快照：PendingAction JSON',
   `created_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
   PRIMARY KEY (`id`),
   KEY `idx_ai_message_conversation` (`conversation_id`,`created_at`)

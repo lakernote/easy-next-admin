@@ -16,7 +16,7 @@ import org.springframework.transaction.annotation.Transactional;
 import java.time.LocalDateTime;
 
 /**
- * Human in the Loop 的“确认/取消”：用户点按钮直接走这里，<b>不经过模型</b>。
+ * 卡片上的“确认 / 取消（跳过）”：用户点按钮直接走这里，<b>不经过模型</b>。
  *
  * <pre>
  * 1. 校验会话归属 + actionId 与会话当前卡片一致；CONFIRM 还要求卡片可确认
@@ -46,7 +46,7 @@ public class ActionDecisionService {
         }
         boolean confirm = request.decision() == ActionDecisionRequest.Decision.CONFIRM;
         if (confirm && !action.confirmable()) {
-            throw new BusinessException("请先补充：" + action.missingLabels());
+            throw new BusinessException(action.question());
         }
         if (!conversations.clearPendingAction(conversation.getId(), action.id())) {
             throw new BusinessException(ErrorCode.CONCURRENT_OPERATION, "该操作已处理或已过期，请重新发起");
@@ -66,11 +66,12 @@ public class ActionDecisionService {
                 throw new BusinessException(e.getMessage());
             }
         } else {
-            userText = "取消「" + action.title() + "」" + (hasText(request.reason()) ? "：" + request.reason() : "");
-            reply = "已取消「" + action.title() + "」" + (action.write() ? "，没有提交任何数据。" : "。");
+            String verb = action.write() ? "取消" : "跳过";
+            userText = verb + "「" + action.title() + "」" + (hasText(request.reason()) ? "：" + request.reason() : "");
+            reply = "已" + verb + "「" + action.title() + "」" + (action.write() ? "，没有提交任何数据。" : "。");
         }
         conversations.saveDecision(conversation, userText, reply, now);
-        return new ChatResponse(conversation.getId(), AgentResult.Status.ANSWERED.name(), reply, null, null, null);
+        return new ChatResponse(conversation.getId(), AgentResult.Status.ANSWERED.name(), reply, null, null);
     }
 
     private static boolean hasText(String value) {

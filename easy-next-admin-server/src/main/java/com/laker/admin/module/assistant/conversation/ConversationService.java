@@ -14,7 +14,6 @@ import com.laker.admin.module.assistant.conversation.mapper.AiMessageMapper;
 import com.laker.admin.module.assistant.dto.ConversationView;
 import com.laker.admin.module.assistant.dto.MessageView;
 import com.laker.admin.module.assistant.hitl.PendingAction;
-import com.laker.admin.module.assistant.hitl.UserChoice;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -89,6 +88,8 @@ public class ConversationService {
     /**
      * 保存一轮对话：用户消息 + 助手回复。
      * 本轮产生了新草稿就覆盖会话上的草稿；否则保留原草稿（用户中途问别的问题，草稿仍可确认）。
+     * 覆盖时做 CAS：只有会话上的草稿仍是本轮开始时读到的那张，才写入新版。否则说明期间已被确认 / 取消，
+     * 慢一拍返回的模型结果不能把草稿写回来（否则同一份申请可能被提交两次）。
      */
     @Transactional(rollbackFor = Exception.class)
     public void saveTurn(AiConversation conversation, String userMessage, AgentResult result, LocalDateTime now) {
@@ -101,16 +102,21 @@ public class ConversationService {
             conversation.setCreatedAt(now);
             conversationMapper.insert(conversation);
         } else {
-            // 只更新需要的列，避免把并发确认时已清除的旧草稿写回去
-            conversationMapper.update(null, Wrappers.<AiConversation>lambdaUpdate()
+            // 只更新需要的列；写新草稿时以本轮开始读到的草稿 id 做 CAS
+            String expected = conversation.getPendingActionId();
+            int updated = conversationMapper.update(null, Wrappers.<AiConversation>lambdaUpdate()
                     .set(AiConversation::getLastMessageAt, now)
                     .set(actionId != null, AiConversation::getPendingActionId, actionId)
                     .set(actionId != null, AiConversation::getPendingActionJson, actionJson)
-                    .eq(AiConversation::getId, conversation.getId()));
+                    .eq(AiConversation::getId, conversation.getId())
+                    .isNull(actionId != null && expected == null, AiConversation::getPendingActionId)
+                    .eq(actionId != null && expected != null, AiConversation::getPendingActionId, expected));
+            if (actionId != null && updated != 1) {
+                throw new BusinessException(ErrorCode.CONCURRENT_OPERATION, "草稿已在别处处理，本次修改未保存，请刷新后重试");
+            }
         }
         insertMessage(conversation, AiMessage.USER, userMessage, null, null, now);
-        Object card = result.action() != null ? result.action() : result.choice();
-        insertMessage(conversation, AiMessage.ASSISTANT, result.reply(), result.status().name(), card, now);
+        insertMessage(conversation, AiMessage.ASSISTANT, result.reply(), result.status().name(), result.action(), now);
     }
 
     /**
@@ -163,18 +169,11 @@ public class ConversationService {
     }
 
     private MessageView toView(AiMessage message, PendingAction current) {
-        PendingAction action = null;
-        UserChoice choice = null;
-        if (message.getCardJson() != null) {
-            if (AgentResult.Status.NEED_CHOICE.name().equals(message.getStatus())) {
-                choice = json.fromJson(message.getCardJson(), UserChoice.class);
-            } else {
-                action = json.fromJson(message.getCardJson(), PendingAction.class);
-            }
-        }
+        PendingAction action = message.getCardJson() == null ? null
+                : json.fromJson(message.getCardJson(), PendingAction.class);
         boolean active = action != null && current != null && current.id().equals(action.id());
         return new MessageView(message.getId(), message.getRole(), message.getContent(), message.getStatus(),
-                action, active, choice, message.getCreatedAt());
+                action, active, message.getCreatedAt());
     }
 
     private void insertMessage(AiConversation conversation, String role, String content, String status,

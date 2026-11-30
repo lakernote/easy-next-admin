@@ -162,12 +162,11 @@ easy:
       api-key: '${EASY_ASSISTANT_MODEL_API_KEY:${AI_ASSISTANT_API_KEY:}}'
       model: ${EASY_ASSISTANT_MODEL_MODEL:${AI_ASSISTANT_MODEL:gpt-6-luna}}
       timeout: ${EASY_ASSISTANT_MODEL_TIMEOUT:${AI_ASSISTANT_TURN_TIMEOUT:60s}}
-      # 推理开关：none = 关闭推理（默认，够用、快、便宜）；low / medium / high = 开启推理；
-      # 置空 = 不发推理参数（老模型、国产模型、vLLM 等不认识该参数时用）。
+      # none = 关闭推理（默认，选 Tool + 填参数不需要推理）；置空 = 不发送（国产模型、vLLM 等不认识该参数时用）。
       reasoning-effort: ${EASY_ASSISTANT_MODEL_REASONING_EFFORT:none}
       # 为空则不发送。OpenAI 新模型保持为空；不认识推理参数的普通模型可设为 0。
       temperature: ${EASY_ASSISTANT_MODEL_TEMPERATURE:}
-      # 单次输出上限（含推理 Token）。
+      # 单次输出上限。
       max-completion-tokens: ${EASY_ASSISTANT_MODEL_MAX_COMPLETION_TOKENS:4000}
       # Tool 以 strict 模式发送（参数严格符合 Schema）；网关不支持时关闭。
       strict-tools: ${EASY_ASSISTANT_STRICT_TOOLS:true}

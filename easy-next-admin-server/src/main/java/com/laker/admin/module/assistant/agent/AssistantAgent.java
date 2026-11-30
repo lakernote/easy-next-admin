@@ -40,7 +40,7 @@ public class AssistantAgent {
         // 3. Agent Loop
         AgentResult result;
         try {
-            result = loop.run(messages, ctx, listener);
+            result = loop.run(messages, ctx, pending, listener);
         } catch (CancellationException e) {
             throw e;
         } catch (RuntimeException e) {
@@ -48,12 +48,12 @@ public class AssistantAgent {
             result = AgentResult.failed("模型服务暂时不可用，请稍后重试。");
         }
 
-        // 4. 存状态（用户停止时不会走到这里，本轮不落库）
-        //    读 Tool 的“待补充”只保留一轮：本轮已回答（补齐后查过了，或用户换了话题）就清掉；写草稿保留到确认/取消/过期
+        // 4. 存状态（用户停止时不会走到这里，本轮不落库；草稿在本轮期间被确认 / 取消时 saveTurn 会拒绝写回）
+        //    非写草稿的卡片（选择题、读 Tool 补参数）只保留一轮：本轮已回答就清掉；写草稿保留到确认/取消/过期
         PendingAction active = result.action() != null ? result.action() : pending;
-        boolean readCardDone = result.action() == null && pending != null && !pending.write()
+        boolean oneShotDone = result.action() == null && pending != null && !pending.write()
                 && result.status() == AgentResult.Status.ANSWERED;
-        if (readCardDone) {
+        if (oneShotDone) {
             conversations.clearPendingAction(conversation.getId(), pending.id());
             active = null;
         }

@@ -64,12 +64,11 @@ class AgentLoopTest {
 
         AgentResult result = run();
 
-        assertThat(result.status()).isEqualTo(AgentResult.Status.NEED_INPUT);
-        assertThat(result.action().missing()).extracting(m -> m.name()).containsExactly("days");
+        assertThat(result.status()).isEqualTo(AgentResult.Status.WAITING);
+        assertThat(result.action().missing()).containsExactly("days");
         assertThat(result.action().write()).isTrue();
         assertThat(result.action().args()).as("null 视为没给：去掉后再补默认值").containsOnly(
                 java.util.Map.entry("title", "标题"), java.util.Map.entry("level", "普通"));
-        assertThat(result.action().optional()).extracting(PendingAction.Input::name).containsExactly("remark");
         assertThat(result.reply()).as("没有查询结果：不再调模型，直接用固定提示").contains("天数");
         assertThat(llm.messagesSeen).hasSize(1);
     }
@@ -80,12 +79,11 @@ class AgentLoopTest {
 
         AgentResult result = run();
 
-        assertThat(result.status()).isEqualTo(AgentResult.Status.NEED_CONFIRM);
+        assertThat(result.status()).isEqualTo(AgentResult.Status.WAITING);
         assertThat(result.reply()).isEqualTo("已生成「演示写入」草稿，请核对后点击“确认”，确认前不会提交。");
         assertThat(llm.messagesSeen).as("单个动作直接返回卡片，不再调模型").hasSize(1);
         assertThat(result.action().confirmable()).isTrue();
         assertThat(result.action().fields()).extracting(WriteTool.Field::value).containsExactly("标题", "2", "普通");
-        assertThat(result.action().optional()).extracting(PendingAction.Input::name).containsExactly("remark");
     }
 
     @Test
@@ -94,9 +92,9 @@ class AgentLoopTest {
 
         AgentResult result = run();
 
-        assertThat(result.status()).isEqualTo(AgentResult.Status.NEED_INPUT);
+        assertThat(result.status()).isEqualTo(AgentResult.Status.WAITING);
         assertThat(result.action().write()).isFalse();
-        assertThat(result.action().missing()).extracting(PendingAction.Input::name).containsExactly("query");
+        assertThat(result.action().missing()).containsExactly("query");
         assertThat(result.reply()).contains("检索词");
     }
 
@@ -108,7 +106,7 @@ class AgentLoopTest {
 
         AgentResult result = run();
 
-        assertThat(result.status()).isEqualTo(AgentResult.Status.NEED_CONFIRM);
+        assertThat(result.status()).isEqualTo(AgentResult.Status.WAITING);
         assertThat(result.reply()).as("模型总结 + 固定提示").startsWith("规则是").endsWith("确认前不会提交。");
         assertThat(llm.toolsSeen.get(2)).as("总结不给 Tool").isEmpty();
         assertThat(llm.messagesSeen.get(2)).as("总结时能看到之前的检索结果")
@@ -139,12 +137,12 @@ class AgentLoopTest {
 
         AgentResult result = run();
 
-        assertThat(result.status()).isEqualTo(AgentResult.Status.NEED_CONFIRM);
+        assertThat(result.status()).isEqualTo(AgentResult.Status.WAITING);
         List<String> responses = llm.messagesSeen.get(1).stream()
                 .filter(ToolResponseMessage.class::isInstance)
                 .map(m -> ((ToolResponseMessage) m).getResponses().get(0).responseData()).toList();
         assertThat(responses).hasSize(3);
-        assertThat(responses.get(0)).contains("NEED_CONFIRM");
+        assertThat(responses.get(0)).contains("WAITING");
         assertThat(responses.get(1)).as("读没有副作用，卡片之后照常执行").contains("\"echo\":\"规则\"");
         assertThat(responses.get(2)).contains("未执行");
     }
@@ -155,9 +153,8 @@ class AgentLoopTest {
 
         AgentResult result = run();
 
-        assertThat(result.status()).isEqualTo(AgentResult.Status.NEED_CONFIRM);
+        assertThat(result.status()).isEqualTo(AgentResult.Status.WAITING);
         assertThat(result.action().args()).containsEntry("level", "紧急").containsEntry("remark", "说明");
-        assertThat(result.action().optional()).isEmpty();
     }
 
     @Test
@@ -192,20 +189,48 @@ class AgentLoopTest {
 
         AgentResult result = run();
 
-        assertThat(result.status()).isEqualTo(AgentResult.Status.NEED_CHOICE);
-        assertThat(result.choice().options()).containsExactly("请假", "报修");
+        assertThat(result.status()).isEqualTo(AgentResult.Status.WAITING);
+        assertThat(result.action().options()).containsExactly("请假", "报修");
+        assertThat(result.action().tool()).as("选择题不属于任何 Tool").isNull();
+        assertThat(result.action().confirmable()).isFalse();
+        assertThat(result.reply()).isEqualTo("你指哪个？");
     }
 
     @Test
-    void choiceBeforeOtherCallsReturnsImmediately() {
+    void answeringChoiceCanCallAnyTool() {
+        PendingAction choice = PendingAction.ask("你指哪个？", List.of("甲", "乙"), false, CONTEXT.now().toLocalDateTime());
+        llm.reply(call("demo_write", "{\"title\":\"乙\",\"days\":1}"));
+
+        AgentResult result = loop.run(List.of(new UserMessage("乙")), CONTEXT, choice, AgentListener.NOOP);
+
+        assertThat(result.action().tool()).isEqualTo("demo_write");
+        assertThat(result.action().args()).containsEntry("title", "乙");
+    }
+
+    @Test
+    void choiceNeverReplacesWriteDraft() {
+        llm.reply(call("demo_write", "{\"title\":\"A\",\"days\":1}"));
+        PendingAction draft = run().action();
+        llm.reply(call("ask_user_choice", "{\"question\":\"你指哪个？\",\"options\":[\"甲\",\"乙\"]}"));
+        llm.reply(new LlmClient.Reply("你指甲还是乙？", List.of()));
+
+        AgentResult result = loop.run(List.of(new UserMessage("怎么算？")), CONTEXT, draft, AgentListener.NOOP);
+
+        assertThat(result.status()).as("改用文字提问，草稿保留").isEqualTo(AgentResult.Status.ANSWERED);
+        assertThat(result.action()).isNull();
+    }
+
+    @Test
+    void writeAfterChoiceIsSkipped() {
         llm.reply(new LlmClient.Reply("", List.of(
                 new LlmClient.ToolCall("c1", "ask_user_choice", "{\"question\":\"哪个？\",\"options\":[\"甲\",\"乙\"]}"),
                 new LlmClient.ToolCall("c2", "demo_write", "{\"title\":\"A\",\"days\":1}"))));
 
         AgentResult result = run();
 
-        assertThat(result.status()).isEqualTo(AgentResult.Status.NEED_CHOICE);
-        assertThat(result.action()).as("选择题之后的调用不处理").isNull();
+        assertThat(result.status()).isEqualTo(AgentResult.Status.WAITING);
+        assertThat(result.action().options()).as("选择题先出卡，之后的写调用不执行").containsExactly("甲", "乙");
+        assertThat(result.reply()).contains("另有 1 项本轮未办理（演示写入）");
         assertThat(llm.messagesSeen).hasSize(1);
     }
 

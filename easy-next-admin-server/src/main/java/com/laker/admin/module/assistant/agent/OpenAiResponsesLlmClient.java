@@ -1,6 +1,5 @@
 package com.laker.admin.module.assistant.agent;
 
-import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.laker.admin.module.assistant.config.AssistantProperties;
@@ -24,22 +23,16 @@ import java.util.function.Consumer;
  * 消息数组 → input 条目：
  *   system                 → {"role":"developer","content":...}
  *   user / assistant 文本  → {"role":"user|assistant","content":...}
- *   assistant 的 tool_call → 本轮模型的原始 output 条目原样回传（reasoning + function_call）
+ *   assistant 的 tool_call → {"type":"function_call","call_id","name","arguments"}
  *   tool 结果              → {"type":"function_call_output","call_id","output"}
- * 返回 output 条目：message.output_text → 文本；function_call → ToolCall；全部条目另存为 rawOutput
+ * 返回 output 条目：message.output_text → 文本；function_call → ToolCall
  * </pre>
  * 模型可以一次返回多个 function_call（并行调用），AgentLoop 逐个处理。
- * 无状态调用（store=false）：每次都把完整消息数组发过去。推理模型调用 Tool 后，官方要求把同一次返回的
- * reasoning 条目（store=false 时带 encrypted_content）连同 Tool 结果一起回传，模型才能接着之前的推理继续；
- * 所以 tool_call 消息回放时直接用 rawOutput。历史消息只存文字，跨轮不回传推理。
+ * 无状态调用（store=false）：每次都把完整消息数组发过去。默认关闭推理（reasoning.effort=none）。
  */
 @Component
 @ConditionalOnProperty(prefix = "easy.assistant.model", name = "api", havingValue = "responses", matchIfMissing = true)
 public class OpenAiResponsesLlmClient extends OpenAiHttpLlmClient {
-
-    private static final ObjectMapper MAPPER = new ObjectMapper();
-    private static final TypeReference<Map<String, Object>> MAP = new TypeReference<>() {
-    };
 
     public OpenAiResponsesLlmClient(AssistantProperties properties, ObjectMapper mapper) {
         super(properties, mapper, properties.getModel().getResponsesPath());
@@ -53,13 +46,9 @@ public class OpenAiResponsesLlmClient extends OpenAiHttpLlmClient {
         if (!tools.isEmpty()) {
             body.put("tools", tools.stream().map(this::functionTool).toList());
         }
-        // reasoning-effort：为空 = 普通模型，不发推理参数；none = 关闭推理；low 等 = 开启推理，并要回推理条目
-        String effort = properties.getReasoningEffort();
-        if (hasText(effort)) {
-            body.put("reasoning", Map.of("effort", effort));
-            if (!"none".equals(effort)) {
-                body.put("include", List.of("reasoning.encrypted_content"));
-            }
+        // 默认 none 关闭推理；为空不发送（不认识该参数的模型）
+        if (hasText(properties.getReasoningEffort())) {
+            body.put("reasoning", Map.of("effort", properties.getReasoningEffort()));
         }
         if (properties.getTemperature() != null) {
             body.put("temperature", properties.getTemperature());
@@ -80,10 +69,6 @@ public class OpenAiResponsesLlmClient extends OpenAiHttpLlmClient {
                 case USER -> items.add(Map.of("role", "user", "content", message.getText()));
                 case ASSISTANT -> {
                     AssistantMessage assistant = (AssistantMessage) message;
-                    if (assistant.getMetadata().get(AgentLoop.RAW_OUTPUT) instanceof List<?> raw) {
-                        raw.forEach(item -> items.add(MAPPER.convertValue(item, MAP)));
-                        continue;
-                    }
                     if (hasText(assistant.getText())) {
                         items.add(Map.of("role", "assistant", "content", assistant.getText()));
                     }
@@ -128,9 +113,7 @@ public class OpenAiResponsesLlmClient extends OpenAiHttpLlmClient {
     Reply parse(JsonNode response) {
         StringBuilder text = new StringBuilder();
         List<ToolCall> calls = new ArrayList<>();
-        List<JsonNode> raw = new ArrayList<>();
         for (JsonNode item : response.path("output")) {
-            raw.add(item);
             switch (item.path("type").asText()) {
                 case "message" -> item.path("content").forEach(part -> {
                     if ("output_text".equals(part.path("type").asText())) {
@@ -143,7 +126,7 @@ public class OpenAiResponsesLlmClient extends OpenAiHttpLlmClient {
                 }
             }
         }
-        return new Reply(text.toString(), calls, calls.isEmpty() ? List.of() : raw);
+        return new Reply(text.toString(), calls);
     }
 
     private Map<String, Object> functionTool(ToolSpec spec) {

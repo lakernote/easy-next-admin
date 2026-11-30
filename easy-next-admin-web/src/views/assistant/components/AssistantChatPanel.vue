@@ -38,13 +38,7 @@
             :active="item.action.id === activeActionId"
             :busy="busy"
             @decide="decideAction"
-            @supply="sendText"
-          />
-          <AssistantChoiceCard
-            v-if="item.choice"
-            :choice="item.choice"
-            :active="item.id === lastAssistantId && !busy"
-            @choose="sendText"
+            @reply="sendText"
           />
         </div>
       </article>
@@ -109,10 +103,9 @@ import { computed, nextTick, ref } from 'vue'
 import { ChatDotRound, Promotion, Right, User, VideoPause } from '@element-plus/icons-vue'
 import { decideAssistantAction, listAssistantMessages } from '@/features/assistant/api'
 import { useAssistantStream } from '@/features/assistant/useAssistantStream'
-import type { ActionDecision, ChatResponse, ChatStatus, PendingAction, UserChoice } from '@/features/assistant/types'
+import type { ActionDecision, ChatResponse, ChatStatus, PendingAction } from '@/features/assistant/types'
 import { PermissionCodes } from '@/permissions/codes'
 import AssistantActionCard from './AssistantActionCard.vue'
-import AssistantChoiceCard from './AssistantChoiceCard.vue'
 import AssistantMessageContent from './AssistantMessageContent.vue'
 
 interface ChatMessage {
@@ -121,13 +114,10 @@ interface ChatMessage {
   content: string
   status?: ChatStatus | 'STOPPED' | null
   action?: PendingAction | null
-  choice?: UserChoice | null
 }
 
 const STATUS_TAG: Partial<Record<string, { label: string; type: 'warning' | 'danger' | 'info' }>> = {
-  NEED_INPUT: { label: '等待补充', type: 'warning' },
-  NEED_CONFIRM: { label: '等待确认', type: 'warning' },
-  NEED_CHOICE: { label: '等待选择', type: 'warning' },
+  WAITING: { label: '等待处理', type: 'warning' },
   FAILED: { label: '失败', type: 'danger' },
   STOPPED: { label: '已停止', type: 'info' }
 }
@@ -155,10 +145,9 @@ const messages = ref<ChatMessage[]>([])
 const activeActionId = ref<string | null>(null)
 const threadRef = ref<HTMLElement>()
 const busy = computed(() => submitting.value || deciding.value)
-const lastAssistantId = computed(() => [...messages.value].reverse().find(item => item.role === 'assistant')?.id)
 let seq = 0
 
-/** 发一条消息：普通输入、建议、补参数选项、选择题答案都走这里。 */
+/** 发一条消息：普通输入、建议、卡片上的选项和自定义回答都走这里。 */
 async function sendText(text: string) {
   const content = text.trim()
   if (!content || busy.value) return
@@ -197,7 +186,7 @@ async function decideAction(action: PendingAction, decision: ActionDecision, rea
       decision,
       reason: reason || undefined
     })
-    const verb = decision === 'CONFIRM' ? '确认' : '取消'
+    const verb = decision === 'CONFIRM' ? '确认' : action.write ? '取消' : '跳过'
     push({ role: 'user', content: `${verb}「${action.title}」${reason ? `：${reason}` : ''}` })
     appendResponse(response)
     emit('turn-finished', conversationId.value)
@@ -220,8 +209,7 @@ function appendResponse(response: ChatResponse) {
     role: 'assistant',
     content: response.reply,
     status: response.status,
-    action: response.action,
-    choice: response.choice
+    action: response.action
   })
 }
 
@@ -239,8 +227,7 @@ async function loadConversation(id: string) {
         role: item.role === 'USER' ? 'user' : 'assistant',
         content: item.content,
         status: item.status,
-        action: item.action,
-        choice: item.choice
+        action: item.action
       })
     )
   } catch (error) {

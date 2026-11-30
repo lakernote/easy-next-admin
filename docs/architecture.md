@@ -46,13 +46,13 @@ flowchart LR
 
 ## 智能助手（Tool-Calling Agent + Human-in-the-Loop）
 
-完整设计、真实 Prompt、上下文与报文示例见 [智能助手](assistant.md)，这里只列实现要点。
+读、写 Tool 的流程图、上下文和报文示例见 [智能助手](assistant.md)。
 
 - 分层：`controller`（HTTP + SSE）→ `agent`（`AssistantAgent` 一轮编排、`PromptBuilder` 上下文组装、`AgentLoop` Function Call 循环、`LlmClient` 模型）→ `tool`（`ReadTool` / `WriteTool`）；`hitl` 负责补参数、确认、取消、选择；`conversation` 负责会话、消息和待处理草稿。
 - 模型接口默认用 OpenAI Responses API，可切换为 Chat Completions；两者都是项目内的轻量 HTTP 客户端（不依赖模型 SDK），Spring AI 只提供消息类型。循环、暂停和写操作确认都由项目代码控制。
-- 上下文：固定 System Prompt + 可信运行上下文 JSON（时间、用户、待处理草稿）+ 最近 12 条文本历史 + 本轮消息。
+- 上下文：固定 System Prompt + 最近最多 12 条历史消息 + 本轮运行上下文（时间、用户、待处理草稿）+ 本轮用户输入。
 - 写操作分两步：`prepare` 只生成草稿；用户点击确认后 `ActionDecisionService` 按 `actionId` CAS 清空草稿并调用 `commit`，不经过模型。
-- 状态只有 `ai_conversation`（含当前草稿）和 `ai_message` 两张表；停止生成的轮次不落库。
+- `ai_conversation` 保存当前草稿，`ai_message` 保存历史正文和卡片快照。服务端在取消检查点抛出取消异常时会跳过本轮保存。
 - 内置 Tool：`help_doc_search`（Markdown 帮助文档按小节切分 + 关键词/二元组打分的迷你 RAG）、`leave_apply`（复用请假审批流），以及控制 Tool `ask_user_choice`。
 
 ## 认证与会话

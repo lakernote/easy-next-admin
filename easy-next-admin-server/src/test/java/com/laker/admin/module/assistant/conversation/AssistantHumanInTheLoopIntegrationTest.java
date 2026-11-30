@@ -60,13 +60,13 @@ class AssistantHumanInTheLoopIntegrationTest {
     void needInputThenConfirmThenCommitOnce() {
         modelCalls("leave_apply", "{\"leaveType\":\"ANNUAL\"}");
         ChatResponse first = chat(null, "帮我请年假");
-        assertThat(first.status()).isEqualTo("NEED_INPUT");
-        assertThat(first.action().missing()).extracting(m -> m.name()).containsExactly("startTime", "endTime", "reason");
+        assertThat(first.status()).isEqualTo("WAITING");
+        assertThat(first.action().missing()).containsExactly("startTime", "endTime", "reason");
 
         modelCalls("leave_apply", "{\"leaveType\":\"ANNUAL\",\"startTime\":\"2026-07-09T09:00:00\","
                 + "\"endTime\":\"2026-07-09T18:00:00\",\"reason\":\"回老家\"}");
         ChatResponse second = chat(first.conversationId(), "明天全天，回老家");
-        assertThat(second.status()).isEqualTo("NEED_CONFIRM");
+        assertThat(second.status()).isEqualTo("WAITING");
         assertThat(second.activeActionId()).isEqualTo(second.action().id());
         assertThat(second.action().fields()).extracting(f -> f.value()).contains("1 天");
 
@@ -105,12 +105,42 @@ class AssistantHumanInTheLoopIntegrationTest {
     }
 
     @Test
+    void editDraftInChatOnlySendsChangedParamsAndBackendMerges() {
+        ChatResponse draft = leaveDraft();
+
+        modelCalls("leave_apply", "{\"startTime\":\"2026-07-10T13:00:00\",\"endTime\":\"2026-07-10T18:00:00\"}");
+        ChatResponse edited = chat(draft.conversationId(), "改成后天下午");
+
+        assertThat(edited.status()).isEqualTo("WAITING");
+        assertThat(edited.action().id()).as("新版换新 id").isNotEqualTo(draft.action().id());
+        assertThat(edited.action().args()).containsEntry("reason", "回老家").containsEntry("leaveType", "ANNUAL");
+        assertThat(edited.action().changed()).containsExactly("开始时间", "结束时间", "请假天数");
+        assertThat(edited.action().fields()).extracting(f -> f.value()).contains("0.5 天");
+        assertThatThrownBy(() -> decide(edited, draft.action().id(), ActionDecisionRequest.Decision.CONFIRM))
+                .as("修改后旧卡片失效").isInstanceOf(BusinessException.class);
+    }
+
+    @Test
+    void slowTurnCannotWriteBackDraftConfirmedMeanwhile() {
+        ChatResponse draft = leaveDraft();
+        when(llm.chat(anyList(), anyList(), any())).thenAnswer(invocation -> {
+            decide(draft, draft.action().id(), ActionDecisionRequest.Decision.CONFIRM);
+            return LlmClient.Reply.call(new LlmClient.ToolCall("call-1", "leave_apply",
+                    "{\"reason\":\"探亲\"}"));
+        });
+
+        assertThatThrownBy(() -> chat(draft.conversationId(), "事由改成探亲"))
+                .isInstanceOf(BusinessException.class).hasMessageContaining("未保存");
+        verify(leaveRequestService).apply(any());
+    }
+
+    @Test
     void readToolAsksForRequiredParamThenRunsAndClearsPending() {
         modelCalls("help_doc_search", "{}");
         ChatResponse first = chat(null, "帮我查一下");
-        assertThat(first.status()).isEqualTo("NEED_INPUT");
+        assertThat(first.status()).isEqualTo("WAITING");
         assertThat(first.action().write()).isFalse();
-        assertThat(first.action().missing()).extracting(m -> m.name()).containsExactly("query");
+        assertThat(first.action().missing()).containsExactly("query");
         assertThatThrownBy(() -> decide(first, first.action().id(), ActionDecisionRequest.Decision.CONFIRM))
                 .as("读卡片不能确认").isInstanceOf(BusinessException.class);
 
@@ -125,6 +155,20 @@ class AssistantHumanInTheLoopIntegrationTest {
     }
 
     @Test
+    void choiceMidDraftKeepsDraft() {
+        ChatResponse draft = leaveDraft();
+        when(llm.chat(anyList(), anyList(), any()))
+                .thenReturn(new LlmClient.Reply("", List.of(new LlmClient.ToolCall("c1", "ask_user_choice",
+                        "{\"question\":\"你想了解哪一项？\",\"options\":[\"天数\",\"审批\"],\"multiple\":null}"))))
+                .thenReturn(LlmClient.Reply.text("你想了解天数还是审批？"));
+
+        ChatResponse aside = chat(draft.conversationId(), "请假怎么算");
+
+        assertThat(aside.status()).isEqualTo("ANSWERED");
+        assertThat(aside.activeActionId()).as("写草稿不被选择题顶掉").isEqualTo(draft.action().id());
+    }
+
+    @Test
     void otherUserCannotSeeConversation() {
         when(llm.chat(anyList(), anyList(), any())).thenReturn(LlmClient.Reply.text("你好"));
         ChatResponse response = chat(null, "你好");
@@ -136,6 +180,14 @@ class AssistantHumanInTheLoopIntegrationTest {
     private void modelCalls(String tool, String arguments) {
         when(llm.chat(anyList(), anyList(), any()))
                 .thenReturn(LlmClient.Reply.call(new LlmClient.ToolCall("call-1", tool, arguments)));
+    }
+
+    private ChatResponse leaveDraft() {
+        modelCalls("leave_apply", "{\"leaveType\":\"ANNUAL\",\"startTime\":\"2026-07-09T09:00:00\","
+                + "\"endTime\":\"2026-07-09T18:00:00\",\"reason\":\"回老家\"}");
+        ChatResponse draft = chat(null, "明天请一天年假回老家");
+        assertThat(draft.status()).isEqualTo("WAITING");
+        return draft;
     }
 
     private ChatResponse chat(Long conversationId, String message) {
